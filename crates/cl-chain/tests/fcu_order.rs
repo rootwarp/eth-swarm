@@ -510,10 +510,10 @@ async fn a_slow_invalid_within_the_el_wait_is_kept() {
 
 /// One forkchoiceUpdated call has three waits, and they end in this order. cl-engine's wait for
 /// the EL ends first (cl-chain's copy of it is cl-engine's own), so cl-engine answers, with the
-/// EL's status or its `TIMEOUT`, while the sender still waits. The sender's wait ends next, so a
-/// call held in cl-engine's queue, or by a stuck cl-engine, is given up by the sender (and sent
-/// again with the latest arguments) before cl-engine's request deadline for forkchoiceUpdated
-/// ends it: the two never end the call at the same moment.
+/// EL's status or its `TIMEOUT`, while the sender still waits. The sender's wait ends next. It
+/// goes out as the request's `grpc-timeout`. cl-engine sends a queued call only if the EL wait
+/// and its margin fit inside it. cl-engine's request deadline for forkchoiceUpdated ends last;
+/// it bounds a caller that sends no header.
 #[test]
 fn the_waits_on_a_forkchoice_call_end_in_order() {
     assert_eq!(
@@ -531,6 +531,12 @@ fn the_waits_on_a_forkchoice_call_end_in_order() {
         FORKCHOICE_UPDATED_TIMEOUT < FCU_CALL_TIMEOUT,
         "the EL wait ({FORKCHOICE_UPDATED_TIMEOUT:?}) must end before the sender's \
          ({FCU_CALL_TIMEOUT:?})"
+    );
+    let fits = cl_engine::client::FORKCHOICE_UPDATED_TIMEOUT + cl_engine::server::RESPONSE_MARGIN;
+    assert!(
+        fits < FCU_CALL_TIMEOUT,
+        "the EL wait and cl-engine's margin ({fits:?}) must fit inside the sender's wait \
+         ({FCU_CALL_TIMEOUT:?}), its grpc-timeout, or cl-engine never sends the call"
     );
     assert!(
         FCU_CALL_TIMEOUT < request_deadline,

@@ -477,7 +477,7 @@ async fn dispatch_at(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::client::EngineEndpoint;
+    use crate::client::{Backoff, EngineEndpoint};
     use crate::test_mock::{required_methods, test_secret, MockEl};
     use serde_json::json;
     use std::future::Future;
@@ -684,6 +684,227 @@ mod tests {
             started.elapsed()
         );
         assert_eq!(payload_seqs(&mock), [1]);
+    }
+
+    /// Seq 2 waits behind seq 1, which stalls before the wire. Its caller's send-by is far past
+    /// seq 2's own deadline. It is still answered at that deadline, and seq 2 is never sent.
+    #[tokio::test]
+    async fn a_send_by_past_the_deadline_still_ends_the_wait_at_the_deadline() {
+        let secret = test_secret([0x56; 32]);
+        let mock = MockEl::start(secret.expose_secret(), required_methods()).await;
+        let queue = queue_on(&mock, secret).await;
+        let (reached, go) = queue.session().hold_before_ready();
+        tokio::time::pause();
+        let first = {
+            let queue = queue.clone();
+            tokio::spawn(async move {
+                queue
+                    .call(
+                        1,
+                        "engine_newPayloadV5",
+                        json!([1]),
+                        Duration::from_secs(60),
+                    )
+                    .await
+            })
+        };
+        reached.notified().await;
+        let queued = Instant::now();
+        let answered = queue
+            .call_by(
+                2,
+                "engine_newPayloadV5",
+                json!([2]),
+                Duration::from_secs(1),
+                Some(queued + Duration::from_secs(60)),
+            )
+            .await;
+        assert!(matches!(answered, Err(CallError::Timeout)), "{answered:?}");
+        // Paused mid-run, the clock is off Tokio's 1 ms timer tick: a timer fires up to 1 ms late.
+        let waited = queued.elapsed();
+        assert!(
+            waited >= Duration::from_secs(1) && waited <= Duration::from_millis(1001),
+            "not answered at its deadline: {waited:?}"
+        );
+        tokio::time::resume();
+        go.notify_one();
+        assert_eq!(first.await.unwrap().unwrap()["status"], "VALID");
+        let value = queue
+            .call(3, "engine_newPayloadV5", json!([3]), Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(value["status"], "VALID");
+        assert_eq!(
+            payload_seqs(&mock),
+            [1, 3],
+            "seq 2 went out after its deadline"
+        );
+    }
+
+    /// The worker stalls on seq 1 before the wire, and 256 released seqs fill its channel. Seq 258
+    /// waits for room only until its send-by, not until its deadline. So it never reaches the
+    /// worker: once seq 1 is done, seq 258 is the next to run.
+    #[tokio::test]
+    async fn a_job_waiting_for_room_in_a_full_queue_gives_up_at_its_send_by() {
+        assert_eq!(QUEUE_DEPTH, 256);
+        let secret = test_secret([0x57; 32]);
+        let mock = MockEl::start(secret.expose_secret(), required_methods()).await;
+        let queue = queue_on(&mock, secret).await;
+        let (reached, go) = queue.session().hold_before_ready();
+        tokio::time::pause();
+        let first = {
+            let queue = queue.clone();
+            tokio::spawn(async move {
+                queue
+                    .call(
+                        1,
+                        "engine_newPayloadV5",
+                        json!([1]),
+                        Duration::from_secs(60),
+                    )
+                    .await
+            })
+        };
+        reached.notified().await;
+        for seq in 2..=257 {
+            queue.release(seq).await.unwrap();
+        }
+        let queued = Instant::now();
+        let answered = queue
+            .call_by(
+                258,
+                "engine_newPayloadV5",
+                json!([258]),
+                Duration::from_secs(5),
+                Some(queued + Duration::from_millis(200)),
+            )
+            .await;
+        assert!(matches!(answered, Err(CallError::Timeout)), "{answered:?}");
+        // Paused mid-run, the clock is off Tokio's 1 ms timer tick: a timer fires up to 1 ms late.
+        let waited = queued.elapsed();
+        assert!(
+            waited >= Duration::from_millis(200) && waited <= Duration::from_millis(201),
+            "not answered at its send-by: {waited:?}"
+        );
+        tokio::time::resume();
+        go.notify_one();
+        assert_eq!(first.await.unwrap().unwrap()["status"], "VALID");
+        let value = queue
+            .call(
+                258,
+                "engine_newPayloadV5",
+                json!([258]),
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("seq 258 had reached the worker");
+        assert_eq!(value["status"], "VALID");
+        assert_eq!(payload_seqs(&mock), [1, 258]);
+    }
+
+    /// Holds the paused clock still until dropped: tokio does not auto-advance paused time while
+    /// a blocking task runs.
+    struct Frozen {
+        _release: std::sync::mpsc::Sender<()>,
+    }
+
+    fn freeze() -> Frozen {
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        tokio::task::spawn_blocking(move || {
+            // Returns once the sender is dropped.
+            let _ = released.recv();
+        });
+        Frozen { _release: release }
+    }
+
+    /// Waits, with the clock still, until `done()`: at most 10 s of wall-clock time.
+    async fn until(done: impl Fn() -> bool, what: &str) {
+        let wall = std::time::Instant::now();
+        while !done() {
+            assert!(wall.elapsed() < Duration::from_secs(10), "{what}");
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// Seq 2 must reconnect first. The EL fails that reconnect's first capability exchange, so
+    /// the reconnect backs off for 3 s. The worker gives it up at seq 2's send-by. Seq 2 is
+    /// answered then and never sent. Seq 3 goes out at once on a new connection. The clock is
+    /// held still throughout: only `advance` moves it.
+    #[tokio::test(start_paused = true)]
+    async fn a_reconnect_before_the_send_is_given_up_at_the_send_by() {
+        let _frozen = freeze();
+        let secret = test_secret([0x58; 32]);
+        let mock = MockEl::start(secret.expose_secret(), required_methods()).await;
+        let backoff = Backoff {
+            initial: Duration::from_secs(3),
+            cap: Duration::from_secs(3),
+        };
+        let config = Config::new(EngineEndpoint::parse(&mock.url(), false).unwrap(), secret)
+            .backoff(backoff);
+        let queue = Queue::connect(config, 1).await.unwrap();
+        let exchanges = || {
+            mock.seen()
+                .iter()
+                .filter(|seen| seen.method == "engine_exchangeCapabilities")
+                .count()
+        };
+        // The EL resets the connection under seq 1.
+        mock.fail_next();
+        let lost = queue
+            .call(1, "engine_newPayloadV5", json!([1]), Duration::from_secs(5))
+            .await;
+        assert!(lost.is_err(), "{lost:?}");
+        assert!(!queue.session().is_connected());
+        // It fails the next capability exchange too.
+        mock.fail_next();
+        let queued = Instant::now();
+        let second = {
+            let queue = queue.clone();
+            tokio::spawn(async move {
+                queue
+                    .call_by(
+                        2,
+                        "engine_newPayloadV5",
+                        json!([2]),
+                        Duration::from_secs(5),
+                        Some(queued + Duration::from_millis(300)),
+                    )
+                    .await
+            })
+        };
+        until(|| exchanges() == 2, "seq 2 did not reconnect").await;
+        tokio::time::advance(Duration::from_millis(300)).await;
+        until(
+            || second.is_finished(),
+            "seq 2 was not answered at its send-by",
+        )
+        .await;
+        let answered = second.await.unwrap();
+        assert!(matches!(answered, Err(CallError::Timeout)), "{answered:?}");
+        let third = {
+            let queue = queue.clone();
+            tokio::spawn(async move {
+                queue
+                    .call(3, "engine_newPayloadV5", json!([3]), Duration::from_secs(5))
+                    .await
+            })
+        };
+        until(
+            || third.is_finished(),
+            "seq 3 waited behind the reconnect of seq 2",
+        )
+        .await;
+        assert_eq!(third.await.unwrap().unwrap()["status"], "VALID");
+        assert_eq!(
+            queued.elapsed(),
+            Duration::from_millis(300),
+            "the clock moved"
+        );
+        assert_eq!(
+            payload_seqs(&mock),
+            [1, 3],
+            "seq 2 went out after its send-by"
+        );
     }
 
     /// Polls `fut` once.

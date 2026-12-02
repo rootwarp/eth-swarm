@@ -1256,10 +1256,11 @@ mod tests {
         assert_eq!(timeout_of(u32::MAX, spec, Duration::from_secs(1)), spec);
     }
 
-    /// A caller's `grpc-timeout` parses as tonic's server parses it: up to 8 digits and one of the
-    /// six units. Anything else (9 digits, no unit, a sign, a fraction, a space) is no timeout.
+    /// A caller's `grpc-timeout` parses by tonic's server rules, up to 8 digits and one of the six
+    /// units, except for a sign. Anything else (9 digits, no unit, a sign, a fraction, a space) is
+    /// no timeout.
     #[test]
-    fn a_grpc_timeout_is_read_as_tonic_reads_it() {
+    fn a_grpc_timeout_is_read_by_tonics_rules_except_a_sign() {
         for (value, want) in [
             ("1H", Duration::from_secs(3600)),
             ("2M", Duration::from_secs(120)),
@@ -1279,6 +1280,7 @@ mod tests {
             "15",
             "15s",
             "-1S",
+            // tonic takes the sign (1 s); the spec form is digits only, so no caller deadline.
             "+1S",
             "1.5S",
             " 1S",
@@ -1293,15 +1295,15 @@ mod tests {
     }
 
     /// A forkchoiceUpdated for a caller that waits until `caller` may be sent until its EL wait
-    /// and [`RESPONSE_MARGIN`] would end there. A caller that waits less than that has a send-by
-    /// already past.
+    /// and [`RESPONSE_MARGIN`] would end there. For a 10 s caller and an 8 s EL wait, that is 1.5 s
+    /// after the request came. A caller that waits less than that has a send-by already past.
     #[test]
     fn a_forkchoice_send_by_leaves_the_el_wait_and_the_margin_inside_the_caller_wait() {
         let now = Instant::now();
         let (wait, el) = (Duration::from_secs(10), Duration::from_secs(8));
         assert_eq!(
             forkchoice_send_by(now + wait, el),
-            now + wait - el - RESPONSE_MARGIN
+            now + Duration::from_millis(1500)
         );
         let short = forkchoice_send_by(now + Duration::from_millis(300), el);
         assert!(short <= Instant::now(), "{short:?}");
