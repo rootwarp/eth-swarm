@@ -29,12 +29,13 @@ use tonic::{Request, Response, Status};
 /// How long a test waits for something that should happen.
 const WAIT: Duration = Duration::from_secs(20);
 
-/// A mock engine.v1 server: it records each `ForkchoiceUpdated` request, reports it on
-/// `arrived`, and answers once `gate` gives it a permit (a stalled EL until then): VALID, or the
-/// status [`MockEngine::answer`] set for the head hash.
+/// A mock engine.v1 server: it records each `ForkchoiceUpdated` request and its `grpc-timeout`,
+/// reports it on `arrived`, and answers once `gate` gives it a permit (a stalled EL until then):
+/// VALID, or the status [`MockEngine::answer`] set for the head hash.
 #[derive(Clone)]
 struct MockEngine {
     seen: Arc<Mutex<Vec<pb::ForkchoiceUpdatedRequest>>>,
+    grpc_timeouts: Arc<Mutex<Vec<Option<String>>>>,
     arrived: mpsc::UnboundedSender<pb::ForkchoiceUpdatedRequest>,
     gate: Arc<Semaphore>,
     statuses: Arc<Mutex<HashMap<Vec<u8>, pb::PayloadStatusKind>>>,
@@ -45,6 +46,7 @@ impl MockEngine {
         let (arrived, rx) = mpsc::unbounded_channel();
         let mock = Self {
             seen: Arc::default(),
+            grpc_timeouts: Arc::default(),
             arrived,
             gate: Arc::new(Semaphore::new(permits)),
             statuses: Arc::default(),
@@ -76,6 +78,12 @@ impl EngineService for MockEngine {
         &self,
         request: Request<pb::ForkchoiceUpdatedRequest>,
     ) -> Result<Response<pb::ForkchoiceUpdatedResponse>, Status> {
+        let grpc_timeout = request
+            .metadata()
+            .get("grpc-timeout")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        self.grpc_timeouts.lock().unwrap().push(grpc_timeout);
         let req = request.into_inner();
         self.seen.lock().unwrap().push(req.clone());
         let _ = self.arrived.send(req.clone());
@@ -561,6 +569,51 @@ async fn custody_and_null_attributes_on_the_wire() {
     );
     assert_eq!(req.timeout_ms, 0);
     assert_eq!(req, sent.request(req.seq));
+    server.stop().await;
+}
+
+/// A `grpc-timeout` value (gRPC over HTTP/2: 1 to 8 digits, then `H`, `M`, `S`, `m`, `u` or `n`).
+fn grpc_timeout(text: &str) -> Option<Duration> {
+    let (digits, unit) = text.split_at(text.len().checked_sub(1)?);
+    if !(1..=8).contains(&digits.len()) || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n: u64 = digits.parse().ok()?;
+    Some(match unit {
+        "H" => Duration::from_secs(n * 3600),
+        "M" => Duration::from_secs(n * 60),
+        "S" => Duration::from_secs(n),
+        "m" => Duration::from_millis(n),
+        "u" => Duration::from_micros(n),
+        "n" => Duration::from_nanos(n),
+        _ => return None,
+    })
+}
+
+/// Each forkchoiceUpdated request tells cl-engine how long the sender waits for its answer: a
+/// `grpc-timeout` of [`FCU_CALL_TIMEOUT`]. cl-engine then sends a queued call to the EL only
+/// while the EL's answer can still come back inside that wait.
+#[tokio::test]
+async fn the_forkchoice_request_carries_the_senders_wait_as_its_grpc_timeout() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("engine.sock");
+    let (mock, mut arrived) = MockEngine::new(Semaphore::MAX_PERMITS);
+    let server = Server::start(&path, mock.clone());
+    let (sender, _metrics, _registry) = sender(&path);
+    for n in [1, 2] {
+        sender.send(args(n));
+        let call = next(&mut arrived).await;
+        answered(&sender, call.seq).await;
+    }
+    let headers = mock.grpc_timeouts.lock().unwrap().clone();
+    assert_eq!(headers.len(), 2, "{headers:?}");
+    for header in headers {
+        assert_eq!(
+            header.as_deref().and_then(grpc_timeout),
+            Some(FCU_CALL_TIMEOUT),
+            "{header:?}"
+        );
+    }
     server.stop().await;
 }
 
