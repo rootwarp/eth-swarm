@@ -55,8 +55,8 @@ struct MockEngine {
     prompts: Arc<Semaphore>,
     /// Gated calls whose request has come, prompted or not.
     requested: Arc<AtomicUsize>,
-    /// The word on each prompt: true for "go".
-    words: Arc<Mutex<Vec<bool>>>,
+    /// The word read on each prompt: "go" or "stop". `None` if the stream ended or broke first.
+    words: Arc<Mutex<Vec<Option<bool>>>>,
 }
 
 impl MockEngine {
@@ -183,9 +183,13 @@ impl EngineService for MockEngine {
             {
                 return;
             }
-            let go = matches!(step(inbound.body().await.ok().flatten()), Some(Word::Go(_)));
-            mock.words.lock().unwrap().push(go);
-            let answer = if go {
+            let word = match step(inbound.body().await.ok().flatten()) {
+                Some(Word::Go(_)) => Some(true),
+                Some(Word::Stop(_)) => Some(false),
+                _ => None,
+            };
+            mock.words.lock().unwrap().push(word);
+            let answer = if word == Some(true) {
                 mock.at_the_el(req).await
             } else {
                 pb::ForkchoiceUpdatedResponse {
@@ -482,8 +486,8 @@ async fn a_halt_while_the_prompt_is_pending_is_answered_stop() {
     .expect("cl-engine reads the sender's word");
     assert_eq!(
         *mock.words.lock().unwrap(),
-        [false],
-        "the word after the halt"
+        [Some(false)],
+        "the word that reached the stream after the halt"
     );
     assert!(
         mock.heads().is_empty(),
@@ -493,6 +497,60 @@ async fn a_halt_while_the_prompt_is_pending_is_answered_stop() {
     assert_eq!(*sender.outcomes().borrow(), None);
     assert_eq!(sender.take_outcome(), None);
     assert_eq!(metrics.sent(), 1);
+    server.stop().await;
+}
+
+/// How long a halt may take while the caller holds a borrow of the outcomes. Without the
+/// borrow it takes no time at all.
+const HALT_WAIT: Duration = Duration::from_secs(2);
+
+/// The caller holds a borrow of [`FcuSender::outcomes`] while the task publishes an answer. On
+/// another thread, the sender is then halted and sent new arguments. Neither waits for the
+/// borrow. The task publishes the answer once the borrow is dropped: the call was cleared before
+/// the halt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_held_outcomes_borrow_does_not_hold_up_a_halt_while_an_answer_is_published() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("engine.sock");
+    let (mock, _arrived) = MockEngine::new(Semaphore::MAX_PERMITS);
+    let server = Server::start(&path, mock.clone());
+    let (sender, _metrics, _registry) = sender(&path);
+    let outcomes = sender.outcomes();
+    let borrowed = outcomes.borrow();
+    sender.send(args(1));
+    // The answer is unread once the task is publishing it.
+    let wall = std::time::Instant::now();
+    let taken = loop {
+        if let Some(outcome) = sender.take_outcome() {
+            break outcome;
+        }
+        assert!(wall.elapsed() < WAIT, "the call was not answered");
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    let (halted, halt_done) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            ForkchoiceSink::halt(&sender);
+            sender.send(args(2));
+            let _ = halted.send(());
+        });
+        let done = halt_done.recv_timeout(HALT_WAIT).is_ok();
+        drop(borrowed);
+        assert!(done, "the halt waited for the caller's outcomes borrow");
+    });
+    let published = outcomes.clone();
+    tokio::time::timeout(WAIT, async {
+        while published.borrow().is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the answer is published once the borrow is dropped");
+    assert_eq!(*published.borrow(), Some(taken));
+    tokio::time::timeout(WAIT, task_ended(&sender))
+        .await
+        .expect("the sender's task ends after the halt");
+    assert_eq!(mock.heads(), [hash(1).to_vec()]);
     server.stop().await;
 }
 

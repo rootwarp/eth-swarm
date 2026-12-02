@@ -1048,4 +1048,37 @@ mod tests {
             "the worker could still claim the job of a caller that is gone"
         );
     }
+
+    /// The caller's "go" is ready before the worker runs again, and the clock is at the reply
+    /// bound by then, or just past it. The worker reads the word before it sees its timer. The
+    /// word is still too late, and the job is not sent.
+    #[tokio::test(start_paused = true)]
+    async fn a_go_read_at_the_reply_bound_is_too_late() {
+        for past in [Duration::ZERO, Duration::from_millis(1)] {
+            let (gate, prompt) = gate();
+            let asked = tokio::spawn(gate.ask());
+            let ask = prompt.prompted().await.expect("the worker asks");
+            // No await between the word and the clock's move: the worker has not run yet.
+            ask.answer(true);
+            tokio::time::advance(GATE_REPLY_TIMEOUT + past).await;
+            assert!(
+                !asked.await.unwrap(),
+                "a go read {past:?} past the reply bound was taken"
+            );
+        }
+    }
+
+    /// A "go" read just inside the reply bound is taken.
+    #[tokio::test(start_paused = true)]
+    async fn a_go_read_just_inside_the_reply_bound_is_taken() {
+        let (gate, prompt) = gate();
+        let asked = tokio::spawn(gate.ask());
+        let ask = prompt.prompted().await.expect("the worker asks");
+        ask.answer(true);
+        tokio::time::advance(GATE_REPLY_TIMEOUT - Duration::from_millis(1)).await;
+        assert!(
+            asked.await.unwrap(),
+            "a go inside the reply bound was refused"
+        );
+    }
 }

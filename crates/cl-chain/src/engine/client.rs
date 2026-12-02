@@ -1066,6 +1066,36 @@ mod tests {
         assert!(slot.halted());
     }
 
+    /// How long a halt that does not wait for the prompt's lock would take to land, at most.
+    const HALT_LANDS: Duration = Duration::from_millis(500);
+
+    /// A halt from another thread while the word is being put on its way waits for the lock.
+    /// So the "go" goes out first, and the call is cleared before the halt.
+    #[test]
+    fn a_halt_during_the_reply_lands_after_the_word() {
+        let slot = Arc::new(Slot::default());
+        let (halted, halt_done) = std::sync::mpsc::channel();
+        let mut said = None;
+        let cleared = slot.clear(|go| {
+            let halting = Arc::clone(&slot);
+            let halted = halted.clone();
+            std::thread::spawn(move || {
+                halting.halt();
+                let _ = halted.send(());
+            });
+            let landed = halt_done.recv_timeout(HALT_LANDS).is_ok();
+            // The word, and whether the halt landed before it went out.
+            said = Some((go, landed));
+            true
+        });
+        assert_eq!(said, Some((true, false)), "the halt landed before the word");
+        assert!(cleared);
+        halt_done
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the halt lands after the word");
+        assert!(slot.halted());
+    }
+
     /// A "go" that could not be put on its way does not clear the call.
     #[test]
     fn a_word_that_did_not_go_out_does_not_clear_the_call() {
