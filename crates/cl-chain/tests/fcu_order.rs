@@ -4,7 +4,8 @@
 //! and a later answer does not replace an unread INVALID. Also the order of the waits on one call
 //! and the `[chain.engine]` config of its socket. These run on real time, except the test of a
 //! slow EL answer: it runs on paused time, held still ([`freeze`]), so only
-//! `tokio::time::advance` moves the clock.
+//! `tokio::time::advance` moves the clock. One test, also on paused time, runs the sender against
+//! a real cl-engine and `testkit`'s mock EL.
 
 use cl_chain::engine::client::{
     EngineSeq, FcuErrorKind, FcuMetrics, FcuSender, BACKOFF_MAX, BACKOFF_MIN, FCU_CALL_TIMEOUT,
@@ -21,6 +22,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use testkit::mock_el;
 use tokio::sync::{mpsc, oneshot, Semaphore};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -664,4 +666,230 @@ fn engine_socket_defaults_to_the_node_socket() {
     ] {
         assert!(engine_socket(&config(refused)).is_err(), "{refused}");
     }
+}
+
+/// A real cl-engine on a Unix socket, its server and queue, in front of `testkit`'s mock EL.
+struct Engine {
+    el: mock_el::MockEl,
+    /// cl-engine's queue, which the test watches for a call that reached it.
+    queue: cl_engine::queue::Queue,
+    socket: PathBuf,
+    _dir: tempfile::TempDir,
+    _stop: oneshot::Sender<()>,
+}
+
+impl Engine {
+    /// The mock EL's JWT key and cl-engine's: a test value.
+    const KEY: [u8; 32] = [7; 32];
+
+    async fn start() -> Self {
+        let el = mock_el::MockEl::start(mock_el::Config {
+            key: Self::KEY,
+            skew: Duration::from_secs(60),
+            now: std::time::SystemTime::now,
+        })
+        .await
+        .unwrap();
+        let endpoint = cl_engine::client::EngineEndpoint::parse(&el.url(), false).unwrap();
+        let config = cl_engine::client::Config::new(endpoint, engine_secret(Self::KEY));
+        let queue = cl_engine::queue::Queue::connect(config, 1)
+            .await
+            .unwrap_or_else(|err| panic!("{err}"));
+        let mut tables = ipc::acl::AclTables::default();
+        tables.callers.insert("cl-chain".into(), uid());
+        for method in ["NewPayload", "ForkchoiceUpdated"] {
+            let path = format!("/ethswarm.engine.v1.EngineService/{method}");
+            tables.methods.insert(path, vec!["cl-chain".into()]);
+        }
+        let acl = Arc::new(ipc::acl::MethodAcl::from_tables("cl-engine", &tables).unwrap());
+        let link = ipc::testkit::fixture::v1_link();
+        let server = cl_engine::server::EngineServer::new(link, acl, queue.clone());
+        let dir = ipc::testkit::tempdir();
+        let socket = dir.path().join("engine.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let (stop, stopped) = oneshot::channel::<()>();
+        let limits = cl_engine::server::Limits::default();
+        tokio::spawn(cl_engine::server::serve(listener, server, limits, async {
+            let _ = stopped.await;
+        }));
+        Self {
+            el,
+            queue,
+            socket,
+            _dir: dir,
+            _stop: stop,
+        }
+    }
+
+    /// The head hash of each forkchoiceUpdated that reached the EL, in order.
+    fn heads(&self) -> Vec<Hash32> {
+        self.el
+            .requests()
+            .into_iter()
+            .filter(|request| request.method == "engine_forkchoiceUpdatedV4")
+            .map(|request| {
+                let head = request.params[0]["headBlockHash"].as_str().unwrap();
+                Hash32::from_slice(&hex::decode(head.trim_start_matches("0x")).unwrap())
+            })
+            .collect()
+    }
+}
+
+/// `key` loaded as cl-engine loads it: an owner-only `jwtsecret` credential file.
+fn engine_secret(key: [u8; 32]) -> cl_engine::jwt::JwtSecret {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(cl_engine::jwt::CREDENTIAL);
+    std::fs::write(&path, hex::encode(key)).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    // A root-owned credential is read as an ACL grant; as root, own it as another UID.
+    let euid = match rustix::process::geteuid().as_raw() {
+        0 => {
+            rustix::fs::chown(&path, Some(rustix::process::Uid::from_raw(4242)), None).unwrap();
+            4242
+        }
+        uid => uid,
+    };
+    let dir_path = dir.path().as_os_str();
+    cl_engine::jwt::load(Some(dir_path), euid, "ethswarm-engine.service").unwrap()
+}
+
+/// Resolves once `done()`, while the other tasks run.
+async fn until(done: impl Fn() -> bool) {
+    while !done() {
+        tokio::task::yield_now().await;
+    }
+}
+
+/// How long the test waits for a step that only a send-by brings about. Without one, the test
+/// goes on and fails where the late INVALID is lost.
+const SEND_BY_STEP: Duration = Duration::from_secs(2);
+
+/// End to end on paused time, held still: the real sender, a real cl-engine and the mock EL. The
+/// EL holds a newPayload (the first `seq`) for 3 s, and the first head waits behind it. At its
+/// send-by (1.5 s) cl-engine answers `TIMEOUT` unsent, and the sender tries the head again after
+/// 1 s. The EL takes it at 3 s and answers `INVALID` 7.5 s later, inside its 8 s wait. A newer
+/// head has superseded it by then. The caller still takes that `INVALID` for the first head.
+/// Nothing was lost in transport, and the EL saw each head once.
+#[tokio::test(start_paused = true)]
+async fn a_late_invalid_for_a_superseded_head_comes_back_through_a_busy_cl_engine() {
+    let _frozen = freeze();
+    let engine = Engine::start().await;
+    let payload_hash = hash(9);
+    engine.el.on_new_payload(
+        payload_hash.0,
+        mock_el::Reply::Delay(Duration::from_secs(3)),
+    );
+    engine.el.on_forkchoice_updated(
+        hash(1).0,
+        mock_el::Reply::InvalidAfter {
+            delay: Duration::from_millis(7500),
+            lvh: Some(hash(8).0),
+        },
+    );
+    let seq = EngineSeq::new();
+    let mut registry = Registry::default();
+    let metrics = FcuMetrics::register(&mut registry);
+    let sender = FcuSender::spawn(&engine.socket, uid(), seq.clone(), metrics.clone());
+    let start = Instant::now();
+
+    let channel = ipc::uds::connect_path(&engine.socket, uid()).await.unwrap();
+    let mut client = pb::engine_service_client::EngineServiceClient::new(channel);
+    let block = format!(r#"[{{"blockHash":"0x{}"}}]"#, hex::encode(payload_hash.0));
+    let request = pb::NewPayloadRequest {
+        seq: seq.next(),
+        params: Some(pb::VersionedData {
+            version: pb::EngineMethodVersion::GloasAmsterdam as i32,
+            encoding: pb::PayloadEncoding::Json as i32,
+            data: block.into_bytes(),
+        }),
+        timeout_ms: 0,
+    };
+    let payload = tokio::spawn(async move { client.new_payload(request).await });
+    let payload_sent = || {
+        engine
+            .el
+            .requests()
+            .iter()
+            .any(|request| request.method == "engine_newPayloadV5")
+    };
+    within_wall(until(payload_sent), WALL_LIMIT)
+        .await
+        .expect("the newPayload reaches the EL");
+
+    sender.send(args(1));
+    within_wall(until(|| engine.queue.waiting() == 1), WALL_LIMIT)
+        .await
+        .expect("the first head reaches cl-engine's queue");
+    // 1.5 s: the send-by, 10 s less the 8 s EL wait and the 0.5 s margin.
+    tokio::time::advance(Duration::from_millis(1500)).await;
+    let unsent = || metrics.errors(FcuErrorKind::Engine) == 1;
+    let _ = within_wall(until(unsent), SEND_BY_STEP).await;
+    // 2.5 s: the backoff is over, and the first head waits behind the newPayload again.
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let _ = within_wall(until(|| engine.queue.waiting() == 2), SEND_BY_STEP).await;
+    // 3 s: the newPayload is answered, and the first head goes to the EL.
+    tokio::time::advance(Duration::from_millis(500)).await;
+    within_wall(until(|| engine.heads() == [hash(1)]), WALL_LIMIT)
+        .await
+        .expect("the first head reaches the EL");
+    let answered = within_wall(payload, WALL_LIMIT)
+        .await
+        .expect("the newPayload is answered")
+        .unwrap()
+        .expect("the newPayload is answered")
+        .into_inner();
+    assert!(answered.error.is_none(), "{:?}", answered.error);
+
+    sender.send(args(2));
+    // 10 s: a call sent at 0 s would be given up now.
+    tokio::time::advance(Duration::from_secs(7)).await;
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+    // 10.5 s: the EL answers INVALID for the first head.
+    tokio::time::advance(Duration::from_millis(500)).await;
+    let first_answer = || sender.outcomes().borrow().is_some();
+    let _ = within_wall(until(first_answer), SEND_BY_STEP).await;
+    let taken = sender
+        .take_outcome()
+        .expect("the late INVALID for the superseded head was lost");
+    assert_eq!(taken.args, args(1));
+    assert_eq!(taken.response.error, None);
+    let status = taken.response.status.expect("a payload status");
+    assert_eq!(status.status, pb::PayloadStatusKind::Invalid as i32);
+    assert_eq!(status.latest_valid_hash, hash(8).to_vec());
+
+    // The newer head goes out next, at once.
+    let newer = || {
+        sender
+            .outcomes()
+            .borrow()
+            .as_ref()
+            .is_some_and(|outcome| outcome.args == args(2))
+    };
+    within_wall(until(newer), WALL_LIMIT)
+        .await
+        .expect("the newer head is answered");
+    let latest = sender.take_outcome().expect("the newer head's answer");
+    assert_eq!(latest.args, args(2));
+    assert!(latest.seq > taken.seq, "{} after {}", latest.seq, taken.seq);
+    let status = latest.response.status.expect("a payload status");
+    assert_eq!(status.status, pb::PayloadStatusKind::Valid as i32);
+    assert_eq!(sender.take_outcome(), None, "each answer once");
+
+    assert_eq!(
+        engine.heads(),
+        [hash(1), hash(2)],
+        "each head reached the EL once"
+    );
+    assert_eq!(
+        metrics.errors(FcuErrorKind::Engine),
+        1,
+        "one unsent TIMEOUT"
+    );
+    assert_eq!(metrics.errors(FcuErrorKind::Rpc), 0, "a call was lost");
+    assert_eq!(metrics.errors(FcuErrorKind::Connect), 0);
+    assert_eq!(metrics.sent(), 3);
+    assert_eq!(start.elapsed(), Duration::from_millis(10_500));
 }

@@ -87,14 +87,16 @@ pub const FORKCHOICE_UPDATED_TIMEOUT: Duration = Duration::from_secs(8);
 /// margin for the trip back) still ends inside this one, else it answers `TIMEOUT` unsent. So
 /// cl-engine answers first: the EL's status, an `INVALID` included, or its own `TIMEOUT`. Only a
 /// call still running at 10 s, held by a stuck cl-engine, is lost here: retried with the latest
-/// arguments, and the EL may still have applied it. cl-engine's request deadline for
-/// forkchoiceUpdated is longer (its `FORKCHOICE_UPDATED_REQUEST_TIMEOUT`, 12 s; the other
-/// methods keep 10 s), so it never ends such a call at the same moment as this wait.
+/// arguments, and the EL may still have applied it. With this header, tonic ends the call 10 s
+/// after cl-engine reads it. A call sent to the EL ends by about 9.5 s, unless cl-engine is
+/// stuck. cl-engine's 12 s forkchoiceUpdated request deadline bounds only callers that send no
+/// header.
 pub const FCU_CALL_TIMEOUT: Duration = Duration::from_secs(10);
 
 // cl-engine's wait for the EL on forkchoiceUpdated ends before the sender's: its answer, the
 // EL's status or its TIMEOUT, comes first. cl-engine is not a dependency of this crate, so
-// tests/fcu_order.rs pins this copy to cl-engine's and the sender's wait under its deadline.
+// tests/fcu_order.rs pins this copy to cl-engine's own. It also pins the EL wait and
+// cl-engine's margin inside the sender's wait.
 const _: () = assert!(FORKCHOICE_UPDATED_TIMEOUT.as_millis() < FCU_CALL_TIMEOUT.as_millis());
 
 /// The `seq` of cl-chain's engine.v1 calls: one counter per process, shared by every caller,

@@ -194,6 +194,13 @@ impl Queue {
         await_reply(rx, send_by, &claim).await
     }
 
+    /// Calls and released seqs handed to the worker that it has not taken yet, for callers that
+    /// watch the queue. Jobs it holds for an earlier `seq` are not counted.
+    #[must_use]
+    pub fn waiting(&self) -> usize {
+        self.tx.max_capacity() - self.tx.capacity()
+    }
+
     /// Gives back `seq` without running anything for it, so later calls do not wait for it.
     /// Call it when a request was refused before [`Queue::call`]. A `seq` that has already
     /// run, been released or been skipped is ignored; a later `call` with a released `seq`
@@ -769,6 +776,7 @@ mod tests {
         for seq in 2..=257 {
             queue.release(seq).await.unwrap();
         }
+        assert_eq!(queue.waiting(), 256, "the channel is not full");
         let queued = Instant::now();
         let answered = queue
             .call_by(

@@ -47,6 +47,8 @@ fn acl(chain_uid: u32, methods: &[&str]) -> Arc<MethodAcl> {
 struct Running {
     mock: MockEl,
     path: PathBuf,
+    /// The server's queue, which tests watch for a call that reached it.
+    queue: Queue,
     _dir: tempfile::TempDir,
     _stop: oneshot::Sender<()>,
 }
@@ -56,7 +58,7 @@ async fn start(acl: Arc<MethodAcl>, limits: Limits) -> Running {
     let mock = MockEl::start(secret.expose_secret(), required_methods()).await;
     let config = Config::new(EngineEndpoint::parse(&mock.url(), false).unwrap(), secret);
     let queue = Queue::connect(config, 1).await.unwrap();
-    let server = EngineServer::new(ipc::testkit::fixture::v1_link(), acl, queue);
+    let server = EngineServer::new(ipc::testkit::fixture::v1_link(), acl, queue.clone());
     let dir = ipc::testkit::tempdir();
     let path = dir.path().join("engine.sock");
     let listener = UnixListener::bind(&path).unwrap();
@@ -67,6 +69,7 @@ async fn start(acl: Arc<MethodAcl>, limits: Limits) -> Running {
     Running {
         mock,
         path,
+        queue,
         _dir: dir,
         _stop: stop,
     }
@@ -1256,13 +1259,18 @@ async fn queued_forkchoice_updated(
     })
 }
 
-/// Runs the other tasks for a moment of wall-clock time with the paused clock still, so a request
-/// just sent reaches the server's queue before the clock moves.
-async fn settle() {
+/// Waits, with the paused clock still, until `n` calls wait in `running`'s queue for the call the
+/// EL holds. A request sent then is in the queue before the clock moves.
+async fn queued(running: &Running, n: usize) {
     let wall = std::time::Instant::now();
-    while wall.elapsed() < Duration::from_millis(200) {
+    while running.queue.waiting() < n {
+        assert!(
+            wall.elapsed() < Duration::from_secs(10),
+            "the call never reached the queue"
+        );
         tokio::task::yield_now().await;
     }
+    assert_eq!(running.queue.waiting(), n);
 }
 
 /// A forkchoiceUpdated whose caller waits [`SENDER_WAIT`] (its `grpc-timeout`) is queued behind a
@@ -1332,7 +1340,7 @@ async fn a_queued_forkchoice_updated_that_fits_the_callers_wait_is_sent_and_its_
     let payload = spawned_new_payload(&running.path, 1).await;
     reached(&running.mock, NEW_PAYLOAD_V5).await;
     let held = queued_forkchoice_updated(&running.path, 2, Some(SENDER_WAIT)).await;
-    settle().await;
+    queued(&running, 1).await;
     tokio::time::advance(SHORT_BUSY_EL).await;
     let reply = payload
         .await
@@ -1367,7 +1375,7 @@ async fn a_queued_forkchoice_updated_without_a_caller_wait_is_sent_after_the_cal
     let payload = spawned_new_payload(&running.path, 1).await;
     reached(&running.mock, NEW_PAYLOAD_V5).await;
     let held = queued_forkchoice_updated(&running.path, 2, None).await;
-    settle().await;
+    queued(&running, 1).await;
     tokio::time::advance(BUSY_EL).await;
     payload
         .await
@@ -1469,7 +1477,8 @@ async fn a_grpc_timeout_past_the_request_deadline_is_capped_there_for_the_send_b
     reached(&headerless.mock, NEW_PAYLOAD_V5).await;
     let cut = queued_forkchoice_updated(&capped.path, 2, Some(Duration::from_secs(30))).await;
     let sent_after = queued_forkchoice_updated(&headerless.path, 2, None).await;
-    settle().await;
+    queued(&capped, 1).await;
+    queued(&headerless, 1).await;
 
     tokio::time::advance(Duration::from_millis(3500)).await;
     let (answer, at) = finished(cut, "not answered at the capped send-by").await;
@@ -1543,7 +1552,8 @@ async fn a_forkchoice_updated_with_a_10_s_wait_is_sent_only_in_its_first_1_5_s()
     let sent_in_time =
         queued_forkchoice_updated(&in_time.path, 2, Some(Duration::from_secs(10))).await;
     let unsent = queued_forkchoice_updated(&too_late.path, 2, Some(Duration::from_secs(10))).await;
-    settle().await;
+    queued(&in_time, 1).await;
+    queued(&too_late, 1).await;
 
     tokio::time::advance(Duration::from_millis(1400)).await;
     let (answer, at) = finished(sent_in_time, "not answered after a 1.4 s hold").await;
