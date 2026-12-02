@@ -85,7 +85,7 @@ Coverage guard (`coverage.rs`): runners read vector files only through `coverage
 
 The skip list is strict, and the run **fails** in any of these cases:
 - a case is neither runnable nor skipped ("unaccounted")
-- a skip entry is past its `expires` date (current entries expire 2026-11-30)
+- a skip entry is past its `expires` date (current entries expire 2027-01-01)
 - a skip entry matches no discovered case (stale). This is only checked for sets that were scanned, so a minimal-only run doesn't flag mainnet or crypto entries.
 
 Every entry needs `reason`, `owner` and `expires`. `source` and `preset` must be known values. A skip entry wins over a handler. When you add a type, also delete its skip entry, or the type never runs.
