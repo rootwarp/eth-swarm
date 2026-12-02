@@ -853,6 +853,52 @@ async fn a_call_waiting_for_another_calls_connection_ends_at_its_own_deadline() 
     assert!(s.mock.seen().is_empty(), "a request was sent");
 }
 
+/// A wait for the lock on opening that ends at the call's deadline leaves nothing behind that a
+/// later call trips on. The call that opens the connection stalls, as above. A second call waits
+/// for the lock and ends at its deadline, 8 s in (`Timeout`). A third call starts 1 s after the
+/// second and waits on past that end. Then the stalled call is dropped, and so lets go of the
+/// lock. The third call gets it, finds no connection and no failed attempt, and opens one of
+/// its own at once. cl-engine answers it VALID. Its request is the first sent, with `seq` 1.
+#[tokio::test(start_paused = true)]
+async fn a_later_call_connects_after_a_wait_for_the_lock_ends_at_its_deadline() {
+    let _frozen = freeze();
+    let s = setup();
+    let (first, second, third) = (block(1, 0), block(2, 1), block(3, 2));
+    let mut opening = Box::pin(s.client.new_payload(&first.envelope, &first.bid));
+    assert!(poll_once(opening.as_mut()).await.is_pending(), "connecting");
+
+    let start = Instant::now();
+    let waiting = s.client.new_payload(&second.envelope, &second.bid);
+    tokio::pin!(waiting);
+    assert!(poll_once(waiting.as_mut()).await.is_pending());
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let later = s.client.new_payload(&third.envelope, &third.bid);
+    tokio::pin!(later);
+    assert!(poll_once(later.as_mut()).await.is_pending());
+    tokio::time::advance(CLIENT_WAIT - Duration::from_secs(1)).await;
+    let verdict = within_wall(waiting, WALL_LIMIT)
+        .await
+        .unwrap_or_else(|| panic!("no verdict at its deadline"));
+    assert_eq!(verdict, ElVerdict::NotVerified(Reason::Timeout));
+    assert_eq!(start.elapsed(), CLIENT_WAIT);
+    assert!(
+        poll_once(later.as_mut()).await.is_pending(),
+        "a verdict while the lock is held"
+    );
+
+    s.mock.answer(Duration::ZERO, Answer::Valid);
+    drop(opening);
+    let verdict = within_wall(later, WALL_LIMIT)
+        .await
+        .unwrap_or_else(|| panic!("no verdict once the lock is free"));
+    assert_eq!(verdict, ElVerdict::Valid);
+    assert_eq!(start.elapsed(), CLIENT_WAIT);
+    let seen = s.mock.seen();
+    assert_eq!(seen.len(), 1, "requests sent: {}", seen.len());
+    assert_eq!(seen[0].seq, 1);
+    assert_eq!(requested_block_hash(&seen[0]), third.block_hash().to_vec());
+}
+
 /// The connection is part of the call's one wait, also when the call opens it late. A first
 /// call takes the lock on opening and stalls. A second call starts with it and waits for the
 /// lock. The first call is dropped exactly at the second call's deadline, 8 s in. The second
@@ -881,6 +927,45 @@ async fn a_connection_opened_at_the_calls_deadline_is_cut_off() {
     assert_eq!(verdict, ElVerdict::NotVerified(Reason::Connect));
     assert_eq!(start.elapsed(), CLIENT_WAIT);
     assert!(s.mock.seen().is_empty(), "a request was sent");
+}
+
+/// A call that has its connection only once its deadline has passed is not sent, and takes no
+/// `seq`. cl-engine runs calls in `seq` order, so a `seq` taken and never sent holds the next
+/// call until that call's own deadline. A first call opens the connection and is answered, with
+/// `seq` 1. A second call starts with it and waits for the lock on opening. It gets the lock
+/// while the first call runs, but is polled again only at its deadline, 8 s in. It finds the
+/// connection then, and ends with no verdict (`Timeout`), unsent. A third call is then sent
+/// with `seq` 2: no number is lost between the first call and the third.
+#[tokio::test(start_paused = true)]
+async fn a_call_past_its_deadline_once_connected_takes_no_seq() {
+    let _frozen = freeze();
+    let s = setup();
+    let (first, second, third) = (block(1, 0), block(2, 1), block(3, 2));
+    s.mock.answer(Duration::ZERO, Answer::Valid);
+    let opening = s.client.new_payload(&first.envelope, &first.bid);
+    tokio::pin!(opening);
+    assert!(poll_once(opening.as_mut()).await.is_pending(), "connecting");
+
+    let start = Instant::now();
+    let late = s.client.new_payload(&second.envelope, &second.bid);
+    tokio::pin!(late);
+    assert!(poll_once(late.as_mut()).await.is_pending());
+    let verdict = within_wall(opening, WALL_LIMIT)
+        .await
+        .unwrap_or_else(|| panic!("no verdict for the first call"));
+    assert_eq!(verdict, ElVerdict::Valid);
+    tokio::time::advance(CLIENT_WAIT).await;
+    let verdict = within_wall(late, WALL_LIMIT)
+        .await
+        .unwrap_or_else(|| panic!("no verdict at its deadline"));
+    assert_eq!(verdict, ElVerdict::NotVerified(Reason::Timeout));
+    assert_eq!(start.elapsed(), CLIENT_WAIT);
+    assert_eq!(s.mock.seen().len(), 1, "the late call was sent");
+
+    let verdict = s.send(&third, Duration::ZERO, Answer::Valid).await;
+    assert_eq!(verdict, ElVerdict::Valid);
+    let seqs: Vec<u64> = s.mock.seen().iter().map(|req| req.seq).collect();
+    assert_eq!(seqs, [1, 2], "the late call took a seq it never sent");
 }
 
 /// One newPayload call has four waits, and they end in this order. cl-engine's wait for the EL
