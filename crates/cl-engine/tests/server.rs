@@ -2175,3 +2175,33 @@ async fn a_gated_forkchoice_updated_stream_ends_at_its_request_deadline() {
         "{end:?}"
     );
 }
+
+/// A gated forkchoiceUpdated whose caller sends a short `grpc-timeout` ends at that caller's
+/// deadline, not at the method's 12 s request deadline. The caller waits [`SHORT_GATED_WAIT`],
+/// so its send-by is 0.1 s after the prompt. It says nothing at the prompt. The clock then jumps
+/// past the reply bound and the caller's deadline at once. The worker has not read its timer
+/// yet, as with a slow scheduler. The stream ends `CANCELLED`, and the call never reaches the EL.
+#[tokio::test(start_paused = true)]
+async fn a_gated_forkchoice_updated_stream_ends_unsent_at_a_short_caller_deadline() {
+    let _frozen = freeze();
+    let limits = Limits::default();
+    assert!(SHORT_GATED_WAIT < limits.forkchoice_updated_timeout);
+    let running = start(acl(me(), &[FORKCHOICE, FORKCHOICE_GATED]), limits).await;
+    running.mock.push_result(forkchoice_valid());
+
+    let mut call = gated_forkchoice_updated(&running.path, 1, Some(SHORT_GATED_WAIT)).await;
+    call.ready().await;
+    tokio::time::advance(SHORT_GATED_WAIT).await;
+    let end = call.replies.message().await;
+
+    assert_eq!(
+        end.as_ref().map_err(Status::code).err(),
+        Some(Code::Cancelled),
+        "{end:?}"
+    );
+    assert!(
+        sent(&running.mock).is_empty(),
+        "sent past the caller's deadline"
+    );
+    only_the_next_call_reaches_the_el(&running, 2).await;
+}
