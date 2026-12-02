@@ -822,7 +822,7 @@ fn forkchoice_valid() -> serde_json::Value {
 /// call is cut off (`CANCELLED`) at the method's deadline, not at the caller's. For
 /// forkchoiceUpdated that is its own deadline, not the shared one; every other method keeps the
 /// shared one. A late EL answer shows it on newPayload. On forkchoiceUpdated a body that never
-/// finishes shows it: a read call whose EL wait cannot fit that deadline is never sent
+/// finishes shows it. A read call whose EL wait cannot fit that deadline is never sent
 /// ([`a_grpc_timeout_past_the_request_deadline_is_capped_there_for_the_send_by`]).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_longer_grpc_timeout_is_capped_at_the_method_deadline() {
@@ -871,8 +871,9 @@ async fn a_longer_grpc_timeout_is_capped_at_the_method_deadline() {
 /// A caller's `grpc-timeout` shorter than the method's request deadline is honored: the call
 /// ends (`CANCELLED`) at the caller's timeout, though the EL answers well inside the deadline, as
 /// the same call without the header shows. Sent raw, so the server's answer is what comes back,
-/// not tonic's client giving up at the same moment. On newPayload: a forkchoiceUpdated whose
-/// caller waits less than its EL wait is never sent, and is answered at once instead
+/// not tonic's client giving up at the same moment. This is shown on newPayload. A
+/// forkchoiceUpdated whose caller waits less than its EL wait is never sent. It is answered at
+/// once instead
 /// ([`a_forkchoice_updated_whose_caller_waits_less_than_the_el_wait_is_answered_at_once_unsent`]).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_shorter_grpc_timeout_ends_the_call_before_the_method_deadline() {
@@ -1124,10 +1125,11 @@ async fn raised_forkchoice_updated(
 
 /// With the default limits, a forkchoiceUpdated whose caller raised its wait past both request
 /// deadlines runs past the shared deadline. Its caller raises `timeout_ms` and sends no
-/// `grpc-timeout`. An EL answer between the shared deadline and forkchoiceUpdated's own comes back. It stops at its own deadline: an
-/// EL answer after that never reaches the caller, and the call ends there, not at the caller's
-/// longer wait. The raised EL wait is capped at that same deadline, so either ends the call at
-/// that moment: the request deadline (`CANCELLED`) or the EL wait (a timeout error).
+/// `grpc-timeout`. An EL answer between the shared deadline and forkchoiceUpdated's own comes
+/// back. It stops at its own deadline. An EL answer after that never reaches the caller. The
+/// call ends there, not at the caller's longer wait. The raised EL wait is capped at that same
+/// deadline. So either ends the call at that moment: the request deadline (`CANCELLED`) or the
+/// EL wait (a timeout error).
 #[tokio::test(start_paused = true)]
 async fn a_raised_forkchoice_updated_wait_runs_past_the_shared_deadline_up_to_its_own() {
     let _frozen = freeze();
@@ -1199,12 +1201,13 @@ async fn a_raised_forkchoice_updated_wait_runs_past_the_shared_deadline_up_to_it
 /// `grpc-timeout` in the queue tests below.
 const SENDER_WAIT: Duration = Duration::from_secs(10);
 
-/// How long the EL holds a newPayload that a forkchoiceUpdated waits behind: past what is left of
-/// [`SENDER_WAIT`] after forkchoiceUpdated's 8 s EL wait, and inside newPayloadV5's own 6 s.
+/// How long the EL holds a newPayload that a forkchoiceUpdated waits behind. It is past what is
+/// left of [`SENDER_WAIT`] after forkchoiceUpdated's 8 s EL wait. It is inside newPayloadV5's
+/// own 6 s.
 const BUSY_EL: Duration = Duration::from_secs(3);
 
-/// A newPayload hold short enough that a forkchoiceUpdated waiting behind it can still be sent
-/// with its whole 8 s EL wait, and a margin for the trip back, inside [`SENDER_WAIT`].
+/// A short newPayload hold. A forkchoiceUpdated waiting behind it can still be sent with its
+/// whole 8 s EL wait inside [`SENDER_WAIT`]. A margin for the trip back fits too.
 const SHORT_BUSY_EL: Duration = Duration::from_secs(1);
 
 /// When the EL answers a forkchoiceUpdated it was sent: near the end of its 8 s EL wait.
@@ -1238,9 +1241,9 @@ async fn spawned_new_payload(
     })
 }
 
-/// A forkchoiceUpdated on its own connection to `path`, with `wait` as its `grpc-timeout` when
-/// given and no raised EL wait (`timeout_ms` 0), as cl-chain sends it. The task returns the
-/// answer and when it came.
+/// A forkchoiceUpdated on its own connection to `path`, as cl-chain sends it. Its `grpc-timeout`
+/// is `wait` when given, and it raises no EL wait (`timeout_ms` 0). The task returns the answer
+/// and when it came.
 async fn queued_forkchoice_updated(
     path: &Path,
     seq: u64,
@@ -1279,9 +1282,9 @@ async fn queued(running: &Running, n: usize) {
 
 /// A forkchoiceUpdated whose caller waits [`SENDER_WAIT`] (its `grpc-timeout`) is queued behind a
 /// newPayload the EL holds for [`BUSY_EL`]. Sent after it, its 8 s EL wait could end after the
-/// caller has gone, and an answer then (an `INVALID` included) would be lost. So it is answered
-/// `TIMEOUT` before the newPayload is done, within the caller's wait, and never sent: the EL sees
-/// only a later forkchoiceUpdated.
+/// caller has gone. An answer then (an `INVALID` included) would be lost. So it is answered
+/// `TIMEOUT` before the newPayload is done, within the caller's wait. It is never sent: the EL
+/// sees only a later forkchoiceUpdated.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_queued_forkchoice_updated_whose_answer_cannot_reach_the_caller_is_answered_unsent() {
     let running = start(acl(me(), &[NEW_PAYLOAD, FORKCHOICE]), Limits::default()).await;
@@ -1325,9 +1328,9 @@ async fn a_queued_forkchoice_updated_whose_answer_cannot_reach_the_caller_is_ans
 }
 
 /// A forkchoiceUpdated whose caller waits [`SENDER_WAIT`] is queued behind a newPayload the EL
-/// holds for [`SHORT_BUSY_EL`]: its whole EL wait still ends inside the caller's wait, so it is
-/// sent. The EL answers `INVALID` [`LATE_INVALID`] after the send, near the end of its 8 s wait,
-/// and that answer reaches the caller before its wait is over.
+/// holds for [`SHORT_BUSY_EL`]. Its whole EL wait still ends inside the caller's wait, so it is
+/// sent. The EL answers `INVALID` [`LATE_INVALID`] after the send, near the end of its 8 s wait.
+/// That answer reaches the caller before its wait is over.
 #[tokio::test(start_paused = true)]
 async fn a_queued_forkchoice_updated_that_fits_the_callers_wait_is_sent_and_its_late_invalid_comes_back(
 ) {
@@ -1364,9 +1367,9 @@ async fn a_queued_forkchoice_updated_that_fits_the_callers_wait_is_sent_and_its_
     assert_eq!(sent(&running.mock), [NEW_PAYLOAD_V5, FORKCHOICE_UPDATED_V4]);
 }
 
-/// Without a `grpc-timeout`, a forkchoiceUpdated queued behind a newPayload the EL holds for
-/// [`BUSY_EL`] waits for it and is then sent, as before: only a caller's own wait limits when a
-/// queued call may still go out.
+/// A forkchoiceUpdated without a `grpc-timeout` is queued behind a newPayload the EL holds for
+/// [`BUSY_EL`]. It waits for it and is then sent, as before. Only a caller's own wait limits when
+/// a queued call may still go out.
 #[tokio::test(start_paused = true)]
 async fn a_queued_forkchoice_updated_without_a_caller_wait_is_sent_after_the_call_ahead() {
     let _frozen = freeze();
@@ -1399,7 +1402,7 @@ async fn a_queued_forkchoice_updated_without_a_caller_wait_is_sent_after_the_cal
 
 /// A caller whose `grpc-timeout` is shorter than forkchoiceUpdated's 8 s EL wait could never get
 /// the EL's answer to it. The call is answered `TIMEOUT` at once, before that wait, and never
-/// sent; its `seq` is used up, so the next call runs at once.
+/// sent. Its `seq` is used up, so the next call runs at once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_forkchoice_updated_whose_caller_waits_less_than_the_el_wait_is_answered_at_once_unsent()
 {
@@ -1457,8 +1460,9 @@ async fn finished<T>(task: JoinHandle<T>, what: &str) -> T {
 
 /// A forkchoiceUpdated whose caller sends a 30 s `grpc-timeout` waits behind a newPayload the EL
 /// holds for 4 s. The caller's wait counts only up to the 12 s request deadline. So the call may
-/// be sent for 3.5 s (12 s less its 8 s EL wait and the 0.5 s margin). It is answered `TIMEOUT`
-/// then and never sent. The same call without a header is sent after the newPayload, as before.
+/// be sent for 3.5 s. That is 12 s less its 8 s EL wait and the 0.5 s margin. It is answered
+/// `TIMEOUT` then and never sent. The same call without a header is sent after the newPayload,
+/// as before.
 #[tokio::test(start_paused = true)]
 async fn a_grpc_timeout_past_the_request_deadline_is_capped_there_for_the_send_by() {
     let _frozen = freeze();
@@ -1528,8 +1532,9 @@ async fn a_grpc_timeout_past_the_request_deadline_is_capped_there_for_the_send_b
 }
 
 /// A forkchoiceUpdated whose caller waits 10 s may be sent for 1.5 s after it comes. That is
-/// 10 s less its 8 s EL wait and the 0.5 s margin. Behind a newPayload held for 1.4 s, it is sent and
-/// answered. Behind one held for 1.6 s, it is answered `TIMEOUT` at 1.5 s and never sent.
+/// 10 s less its 8 s EL wait and the 0.5 s margin. Behind a newPayload held for 1.4 s, it is
+/// sent and answered. Behind one held for 1.6 s, it is answered `TIMEOUT` at 1.5 s and never
+/// sent.
 #[tokio::test(start_paused = true)]
 async fn a_forkchoice_updated_with_a_10_s_wait_is_sent_only_in_its_first_1_5_s() {
     let _frozen = freeze();
@@ -1598,7 +1603,7 @@ async fn a_forkchoice_updated_with_a_10_s_wait_is_sent_only_in_its_first_1_5_s()
     );
 }
 
-/// With nothing ahead of it, a forkchoiceUpdated is sent only if its caller waits past 8.5 s:
+/// A forkchoiceUpdated has nothing ahead of it. It is sent only if its caller waits past 8.5 s,
 /// its 8 s EL wait and the 0.5 s margin. A caller that waits 8.4 s is answered `TIMEOUT` at once,
 /// unsent. One that waits 8.6 s is sent.
 #[tokio::test(start_paused = true)]
@@ -1876,8 +1881,8 @@ async fn a_gated_go_just_inside_the_reply_bound_is_sent() {
     assert_eq!(sent(&running.mock), [FORKCHOICE_UPDATED_V4]);
 }
 
-/// How long the caller of a gated call waits for the go below: its send-by is 0.1 s after
-/// cl-engine read the call (8 s EL wait, 0.5 s margin).
+/// How long the caller of a gated call waits for the go below. Its send-by is 0.1 s after
+/// cl-engine read the call: 8 s EL wait, 0.5 s margin.
 const SHORT_GATED_WAIT: Duration = Duration::from_millis(8600);
 
 /// The send-by of a gated forkchoiceUpdated passes while cl-engine waits for the caller's word.
@@ -1927,9 +1932,9 @@ async fn a_gated_forkchoice_updated_whose_caller_closes_its_side_at_the_prompt_i
     only_the_next_call_reaches_the_el(&running, 2).await;
 }
 
-/// A word that is neither "go" nor "stop" is a "stop". Each of these is answered `TIMEOUT` and
-/// never reaches the EL: a second hello, a frame with neither hello nor body, a body without a
-/// step, and a second request.
+/// A word that is neither "go" nor "stop" is a "stop". The words here are a second hello and a
+/// frame with neither hello nor body. Then a body without a step, and a second request. Each
+/// call is answered `TIMEOUT` and never reaches the EL.
 #[tokio::test(start_paused = true)]
 async fn a_gated_word_that_is_neither_go_nor_stop_is_answered_unsent() {
     let _frozen = freeze();

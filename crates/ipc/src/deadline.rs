@@ -13,8 +13,8 @@
 //! and counts it in [`FenceMetrics`], which the tables of successive streams share.
 //!
 //! Unary calls (those of `engine.v1`) exchange no hello, so there is no server generation to
-//! echo. The client fences them the same way, locally: a [`Calls`] per connection with a generation
-//! it draws itself ([`Generation::random`]) at every (re)connect, and a call's result is
+//! echo. The client fences them the same way, locally. It keeps a [`Calls`] per connection, with
+//! a generation it draws itself ([`Generation::random`]) at every (re)connect. A call's result is
 //! delivered with the fence of its own request (`Fence::new(tag, 0, hash)`) when the RPC
 //! returns. A call still running when the connection is replaced has already failed as IGNORE,
 //! and its result is dropped as late.

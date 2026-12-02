@@ -3,7 +3,7 @@
 //! no payload attributes, a halted sender sends nothing more, the caller takes each answer once,
 //! and a later answer does not replace an unread INVALID. Also the order of the waits on one call
 //! and the `[chain.engine]` config of its socket. These run on real time, except the test of a
-//! slow EL answer: it runs on paused time, held still ([`freeze`]), so only
+//! slow EL answer. It runs on paused time, held still ([`freeze`]). So only
 //! `tokio::time::advance` moves the clock. The tests of a real cl-engine and `testkit`'s mock EL
 //! run on paused time too. The mock server serves `ForkchoiceUpdatedGated` as cl-engine does: a
 //! "ready" prompt, then the answer. A call reaches its EL only on "go".
@@ -714,8 +714,8 @@ async fn a_slow_invalid_within_the_el_wait_is_kept() {
 }
 
 /// One forkchoiceUpdated call has three waits, and they end in this order. cl-engine's wait for
-/// the EL ends first (cl-chain's copy of it is cl-engine's own), so cl-engine answers, with the
-/// EL's status or its `TIMEOUT`, while the sender still waits. The sender's wait ends next. It
+/// the EL ends first (cl-chain's copy of it is cl-engine's own). So cl-engine answers while the
+/// sender still waits, with the EL's status or its `TIMEOUT`. The sender's wait ends next. It
 /// goes out as the request's `grpc-timeout`. cl-engine sends a queued call only if the EL wait
 /// and its margin fit inside it. cl-engine's request deadline for forkchoiceUpdated ends last;
 /// it bounds a caller that sends no header.
