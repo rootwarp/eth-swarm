@@ -1053,35 +1053,68 @@ mod tests {
     }
 
     /// The caller's "go" is ready before the worker runs again. By then the clock is at the
-    /// reply bound, or just past it. The worker reads the word before it sees its timer. The
-    /// word is still too late, and the job is not sent.
+    /// reply bound, 250 ms, or just past it. The worker reads the word before it sees its timer.
+    /// The word is still too late, and the job is not sent.
     #[tokio::test(start_paused = true)]
     async fn a_go_read_at_the_reply_bound_is_too_late() {
-        for past in [Duration::ZERO, Duration::from_millis(1)] {
+        for at in [Duration::from_millis(250), Duration::from_millis(251)] {
             let (gate, prompt) = gate();
             let asked = tokio::spawn(gate.ask());
             let ask = prompt.prompted().await.expect("the worker asks");
             // No await between the word and the clock's move: the worker has not run yet.
             ask.answer(true);
-            tokio::time::advance(GATE_REPLY_TIMEOUT + past).await;
+            tokio::time::advance(at).await;
             assert!(
                 !asked.await.unwrap(),
-                "a go read {past:?} past the reply bound was taken"
+                "a go read {at:?} after the prompt was taken"
             );
         }
     }
 
-    /// A "go" read just inside the reply bound is taken.
+    /// A "go" read just inside the reply bound, 249 ms after the prompt, is taken.
     #[tokio::test(start_paused = true)]
     async fn a_go_read_just_inside_the_reply_bound_is_taken() {
         let (gate, prompt) = gate();
         let asked = tokio::spawn(gate.ask());
         let ask = prompt.prompted().await.expect("the worker asks");
         ask.answer(true);
-        tokio::time::advance(GATE_REPLY_TIMEOUT - Duration::from_millis(1)).await;
+        tokio::time::advance(Duration::from_millis(249)).await;
         assert!(
             asked.await.unwrap(),
             "a go inside the reply bound was refused"
+        );
+    }
+
+    /// A gated job's send-by passes while the worker waits for its caller's word. The caller
+    /// then says "go" inside the reply bound. The worker reads the word before the caller's side
+    /// looks at the send-by again, so the job is not abandoned yet. It is still answered
+    /// `TIMEOUT`, and never sent.
+    #[tokio::test(start_paused = true)]
+    async fn a_go_after_the_send_by_is_not_sent_before_the_caller_looks_again() {
+        let _frozen = freeze();
+        let secret = test_secret([0x59; 32]);
+        let mock = MockEl::start(secret.expose_secret(), required_methods()).await;
+        let queue = queue_on(&mock, secret).await;
+        let send_by = Instant::now() + Duration::from_millis(100);
+        let (gate, prompt) = gate();
+        let method = "engine_forkchoiceUpdatedV4";
+        let timeout = Duration::from_secs(8);
+        let call = queue.call_gated(1, method, json!([1]), timeout, Some(send_by), gate);
+        tokio::pin!(call);
+        // The job is queued. Its caller's side is not polled again until the worker has read
+        // the word.
+        assert!(poll_once(call.as_mut()).await.is_pending());
+        let ask = prompt.prompted().await.expect("the worker asks");
+        tokio::time::advance(Duration::from_millis(150)).await;
+        ask.answer(true);
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        let answered = call.await;
+        assert!(matches!(answered, Err(CallError::Timeout)), "{answered:?}");
+        assert!(
+            !mock.seen().iter().any(|seen| seen.method == method),
+            "sent after its send-by"
         );
     }
 }

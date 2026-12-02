@@ -1859,8 +1859,8 @@ async fn a_gated_forkchoice_updated_whose_caller_waits_less_than_the_el_wait_is_
     only_the_next_call_reaches_the_el(&running, 2).await;
 }
 
-/// A "go" just inside [`GATE_REPLY_TIMEOUT`] sends the call, and the EL's answer comes back on
-/// the stream.
+/// A "go" 249 ms after the prompt, just inside [`GATE_REPLY_TIMEOUT`], sends the call. The EL's
+/// answer comes back on the stream.
 #[tokio::test(start_paused = true)]
 async fn a_gated_go_just_inside_the_reply_bound_is_sent() {
     let _frozen = freeze();
@@ -1869,7 +1869,7 @@ async fn a_gated_go_just_inside_the_reply_bound_is_sent() {
 
     let mut call = gated_forkchoice_updated(&running.path, 1, None).await;
     call.ready().await;
-    tokio::time::advance(GATE_REPLY_TIMEOUT - Duration::from_millis(1)).await;
+    tokio::time::advance(Duration::from_millis(249)).await;
     call.say(GatedStep::Go(pb::GatedSendGo {})).await;
     let reply = call.answer().await;
 
