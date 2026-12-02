@@ -15,10 +15,11 @@
 //! call fails with [`CallError::Overloaded`].
 //!
 //! Every job has a deadline for being sent (its send-by), including while it waits for an
-//! earlier `seq`. A job is never sent after it or after its caller has gone (the [`Queue::call`]
-//! future was dropped); it is checked right before it is sent. Its `seq` is still used up, so
-//! later jobs do not wait for it. Once a job is sent, the EL gets its full response timeout,
-//! counted from the send: time spent queued never shortens it (execution-apis `common.md`).
+//! earlier `seq`. A job is never sent after it, or after its caller has gone (the
+//! [`Queue::call`] future was dropped). It is checked right before it is sent. Its `seq` is
+//! still used up, so later jobs do not wait for it. Once a job is sent, the EL gets its full
+//! response timeout, counted from the send. Time spent queued never shortens it
+//! (execution-apis `common.md`).
 //! Whether the caller gives up first or the worker sends first is settled by one
 //! compare-and-swap on the job's [`Claim`], so a job is either answered unsent or sent. The
 //! worker claims a job only once the connection is ready to take the request, right before the
@@ -60,8 +61,9 @@ use tokio::time::Instant;
 pub const QUEUE_DEPTH: usize = 256;
 
 /// How long the worker waits for a gated job's caller to answer its prompt ([`Gate`]). No answer
-/// by then counts as "stop": the job is answered unsent. The worker runs no other job meanwhile.
-/// So this bound is what one silent caller can cost the queue.
+/// by then counts as "stop": the job is answered unsent. The bound is exact. A word the worker
+/// reads at it or later is too late, also one that came just before. The worker runs no other
+/// job meanwhile. So this bound is what one silent caller can cost the queue.
 pub const GATE_REPLY_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// The worker's side of a gated job ([`Queue::call_gated`]).
@@ -82,16 +84,17 @@ pub fn gate() -> (Gate, GatePrompt) {
 }
 
 impl Gate {
-    /// Asks the caller. True only on its "go" within [`GATE_REPLY_TIMEOUT`].
-    async fn ask(self) -> bool {
+    /// Asks the caller. True only on its "go", read before [`GATE_REPLY_TIMEOUT`] has passed
+    /// since the prompt.
+    pub(crate) async fn ask(self) -> bool {
         let (ask, word) = oneshot::channel();
+        let bound = Instant::now() + GATE_REPLY_TIMEOUT;
         if self.0.send(GateAsk(ask)).is_err() {
             return false;
         }
-        matches!(
-            tokio::time::timeout(GATE_REPLY_TIMEOUT, word).await,
-            Ok(Ok(true))
-        )
+        let word = tokio::time::timeout_at(bound, word).await;
+        // The timer is checked only after the word. So a word read now may have come at the bound.
+        matches!(word, Ok(Ok(true))) && Instant::now() < bound
     }
 }
 
@@ -373,9 +376,9 @@ impl Queue {
     }
 }
 
-/// Waits for the worker's answer. At `send_by`, a job that has not been sent is abandoned
-/// (the worker will not send it); one already sent keeps waiting for its response, which the
-/// worker bounds by the job's response timeout. Dropping the future abandons the job too.
+/// Waits for the worker's answer. At `send_by`, a job that has not been sent is abandoned: the
+/// worker will not send it. One already sent keeps waiting for its response. The worker bounds
+/// that wait by the job's response timeout. Dropping the future abandons the job too.
 async fn await_reply(
     mut rx: oneshot::Receiver<Result<Value, CallError>>,
     send_by: Instant,
@@ -1049,8 +1052,8 @@ mod tests {
         );
     }
 
-    /// The caller's "go" is ready before the worker runs again, and the clock is at the reply
-    /// bound by then, or just past it. The worker reads the word before it sees its timer. The
+    /// The caller's "go" is ready before the worker runs again. By then the clock is at the
+    /// reply bound, or just past it. The worker reads the word before it sees its timer. The
     /// word is still too late, and the job is not sent.
     #[tokio::test(start_paused = true)]
     async fn a_go_read_at_the_reply_bound_is_too_late() {

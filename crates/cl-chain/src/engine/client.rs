@@ -23,8 +23,14 @@
 //!   queues a `ForkchoiceUpdated`. Right before the send to the EL, cl-engine prompts: "ready".
 //!   The task answers under the slot's lock, the lock that [`ForkchoiceSink::halt`] takes. It
 //!   says "go" unless halted, else "stop". A call is *cleared* once its "go" is on its way. A
-//!   cleared call is on the wire to the EL, and may still be answered. A call that is not
-//!   cleared never reaches the EL.
+//!   cleared call can reach the EL, also after a later halt. A call that is not cleared never
+//!   reaches the EL. After a "stop", the task reads on to cl-engine's answer, so that the word
+//!   reaches cl-engine.
+//! - **The one gated caller.** This sender is the only caller that uses the gate, and it calls
+//!   only `ForkchoiceUpdatedGated`. The unary `ForkchoiceUpdated` is not gated: a halt does not
+//!   stop a call made through it. cl-engine's method ACL must allow
+//!   `/ethswarm.engine.v1.EngineService/ForkchoiceUpdatedGated` for cl-chain. Without it, each
+//!   call is refused with `PERMISSION_DENIED` and not retried: forkchoiceUpdated fails closed.
 //! - **Retries.** A failure on the way to the EL is retried with the latest arguments (the
 //!   failed ones, unless newer ones came). The retry comes after a backoff that doubles from
 //!   [`BACKOFF_MIN`] to [`BACKOFF_MAX`] and resets after an answer. Those failures are:
@@ -44,11 +50,15 @@
 //!   reads the status only to keep an unread `INVALID` or `INVALID_BLOCK_HASH` (with no
 //!   `EngineError`) for `take_outcome`: a later answer does not replace it.
 //! - **Halt** ([`ForkchoiceSink::halt`]). The arguments not taken yet go, and a lost call is not
-//!   put back. No call is cleared after the halt, so none reaches the EL after it. The halt and
-//!   the "go" each take the slot's lock, so they are atomic. A call cleared before the halt can
-//!   still be answered, and its answer is an outcome. Once halted, the answer to a call that was
-//!   not cleared is not an outcome. The task then ends. The chain core halts the sender when the
-//!   EL contradicts itself.
+//!   put back. No call is cleared after the halt: the halt and the "go" each take the slot's
+//!   lock. At most one call, cleared before the halt, can still reach the EL after it. Its
+//!   answer is an outcome. Once halted, the answer to a call that was not cleared is not an
+//!   outcome. The task then ends. The chain core halts the sender when the EL contradicts
+//!   itself, and then acts on no answer.
+//! - **Publishing.** Whether an answer is an outcome is decided under the slot's lock. An
+//!   outcome is kept for `take_outcome` under that lock too. [`FcuSender::outcomes`] is written
+//!   right after the lock is released. So a caller that holds a borrow of it can still halt or
+//!   send.
 //! - **Metrics.** `chain_fcu_sent_total` (calls sent), `chain_fcu_coalesced_total`, and
 //!   `chain_fcu_errors_total{kind}` ([`FcuErrorKind`]).
 
@@ -315,13 +325,16 @@ impl Slot {
         reply(go) && go
     }
 
-    /// Runs `publish` for a call's answer, under the lock [`Slot::halt`] takes. Once halted, the
-    /// answer to a call that was not cleared is dropped: that call never reached the EL.
-    fn publish(&self, cleared: bool, publish: impl FnOnce()) {
+    /// Decides whether a call's answer is an outcome, under the lock [`Slot::halt`] takes. If it
+    /// is, `keep` runs under that lock too, and this returns true. Once halted, the answer to a
+    /// call that was not cleared is not an outcome: that call never reached the EL.
+    fn publish(&self, cleared: bool, keep: impl FnOnce()) -> bool {
         let _latest = self.lock();
-        if cleared || !self.halted() {
-            publish();
+        let outcome = cleared || !self.halted();
+        if outcome {
+            keep();
         }
+        outcome
     }
 
     fn lock(&self) -> MutexGuard<'_, Option<ForkchoiceArgs>> {
@@ -433,10 +446,15 @@ impl Task {
             match self.call(args, &mut cleared).await {
                 Ok(outcome) => {
                     backoff = BACKOFF_MIN;
-                    self.slot.publish(cleared, || {
-                        lock_unread(&self.unread).put(outcome.clone());
+                    // The watch is written once the slot's lock is released. So a caller that
+                    // holds a borrow of it can still halt or send.
+                    let unread = &self.unread;
+                    if self
+                        .slot
+                        .publish(cleared, || lock_unread(unread).put(outcome.clone()))
+                    {
                         self.outcomes.send_replace(Some(outcome));
-                    });
+                    }
                 }
                 Err(Failed::Refused) => backoff = BACKOFF_MIN,
                 Err(Failed::Lost) => {
@@ -551,7 +569,8 @@ impl Task {
 
     /// One `ForkchoiceUpdatedGated` call: the hello and `request` at once, then the word on
     /// cl-engine's prompt ([`Slot::clear`]), then cl-engine's answer. Sets `cleared` once the
-    /// "go" is on its way. Each side sends one hello, first.
+    /// "go" is on its way. Each side sends one hello, first. After a "stop", the stream is read
+    /// on to cl-engine's answer, so that the word reaches cl-engine before the stream ends.
     async fn gated_call(
         &self,
         client: &mut EngineServiceClient<Channel>,
@@ -572,6 +591,7 @@ impl Task {
             .map_err(Broken::Status)?
             .into_inner();
         let mut guard = FrameGuard::new();
+        let mut said = false;
         loop {
             let Some(reply) = replies.message().await.map_err(Broken::Status)? else {
                 return Err(Broken::Closed);
@@ -588,7 +608,8 @@ impl Task {
                 Err(err) => return Err(Broken::Contract(err)),
             };
             match step {
-                Some(Prompt::Ready(_)) if !*cleared => {
+                Some(Prompt::Ready(_)) if !said => {
+                    said = true;
                     let word = |go| {
                         gated(if go {
                             Word::Go(pb::GatedSendGo {})
@@ -597,14 +618,12 @@ impl Task {
                         })
                     };
                     *cleared = self.slot.clear(|go| words.try_send(word(go)).is_ok());
-                    if !*cleared {
-                        return Err(Broken::Stopped);
-                    }
                 }
+                Some(Prompt::Response(_)) if said && !*cleared => return Err(Broken::Stopped),
                 Some(Prompt::Response(response)) => return Ok(response),
                 Some(Prompt::Ready(_)) => {
                     return Err(Broken::Contract(ContractError::violation(
-                        "cl-engine prompted a cleared forkchoiceUpdated again",
+                        "cl-engine prompted a forkchoiceUpdated again",
                     )));
                 }
                 None => {

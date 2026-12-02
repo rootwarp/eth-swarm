@@ -12,8 +12,9 @@ import "ethswarm/common/v1/envelope.proto";
 //  - Calls are executed in the order received, one at a time per EL, so forkchoiceUpdated never
 //    overtakes an earlier newPayload. cl-chain owns optimistic status and fcU ordering; cl-engine keeps
 //    no fork-choice or optimistic state.
-//  - ForkchoiceUpdatedGated is the one stream. Its send to the EL waits for the caller's word. So a
-//    caller that stops itself also stops the send of a call already queued here.
+//  - ForkchoiceUpdatedGated is the one stream. Its send to the EL waits for the caller's word. A
+//    caller that stops itself before it says go also stops the send of a call queued here. A call
+//    it said go to can still reach the EL after that. ForkchoiceUpdated itself is not gated.
 //  - Method version is chosen by the caller via EngineMethodVersion and must match the fork of the payload's
 //    timestamp; the EL answers -38005 "Unsupported fork" otherwise (surfaced as ENGINE_ERROR_UNSUPPORTED_FORK).
 //
@@ -245,6 +246,8 @@ service EngineService {
   // M1.
   rpc ExchangeCapabilities(ExchangeCapabilitiesRequest) returns (ExchangeCapabilitiesResponse);
   // engine_forkchoiceUpdatedV4, payload_attributes unset, sent to the EL only on the caller's go
-  // (see ForkchoiceUpdatedGatedRequest). cl-chain's forkchoiceUpdated sender uses it.
+  // (see ForkchoiceUpdatedGatedRequest). cl-chain's forkchoiceUpdated sender uses it, and no other
+  // method. So cl-engine's method ACL must allow this path for cl-chain. Without it, each of
+  // those calls is refused with PERMISSION_DENIED, and forkchoiceUpdated fails closed.
   rpc ForkchoiceUpdatedGated(stream ForkchoiceUpdatedGatedRequest) returns (stream ForkchoiceUpdatedGatedResponse);
 }

@@ -23,7 +23,10 @@
 //!   unsent. The timeout counts only up to the method's request deadline.
 //! - `ForkchoiceUpdatedGated` is forkchoiceUpdated on a stream: the same checks, queue job and
 //!   deadlines. Right before the send, the worker asks the caller on the stream ([`Gate`]). The
-//!   call goes to the EL only on the caller's "go".
+//!   call goes to the EL only on the caller's "go". The unary `ForkchoiceUpdated` is not gated.
+//!   cl-chain's forkchoiceUpdated sender calls only the gated method. So the method ACL must
+//!   allow `/ethswarm.engine.v1.EngineService/ForkchoiceUpdatedGated` for cl-chain. Without it,
+//!   each of its calls is refused with `PERMISSION_DENIED`: forkchoiceUpdated fails closed.
 //! - Errors and logs carry codes, UIDs and fixed text: never the secret or a payload.
 //!
 //! The socket itself comes from [`ipc::uds::bind`] (owned directory, stale socket removed only
@@ -32,7 +35,7 @@ use crate::client::{
     CallError, FORKCHOICE_UPDATED_TIMEOUT, GET_BLOBS_TIMEOUT, GET_PAYLOAD_TIMEOUT,
     NEW_PAYLOAD_TIMEOUT, NEW_PAYLOAD_V5_TIMEOUT,
 };
-use crate::queue::{self, Gate, GatePrompt, Queue, GATE_REPLY_TIMEOUT};
+use crate::queue::{self, Gate, GateAsk, GatePrompt, Queue, GATE_REPLY_TIMEOUT};
 use ethswarm_proto::common::ErrorCode;
 use ethswarm_proto::engine as pb;
 use ipc::acl::{AclLayer, MethodAcl};
@@ -248,11 +251,8 @@ async fn relay_gate(
     };
     if let Some(mut ask) = prompted {
         let ready = gated_body(GatedReply::Ready(pb::GatedSendReady {}));
-        let go = frames.send(ready).await.is_ok()
-            && tokio::select! {
-                word = inbound.body() => is_go(word, link),
-                () = ask.given_up() => false,
-            };
+        let go =
+            frames.send(ready).await.is_ok() && read_word(&mut ask, inbound.body(), link).await;
         ask.answer(go);
     }
     tokio::select! {
@@ -261,12 +261,21 @@ async fn relay_gate(
     }
 }
 
+/// The caller's word on a gated stream, as [`Guarded::body`] reads it.
+type GatedWord = Result<Option<Accepted<pb::ForkchoiceUpdatedGatedRequestBody>>, ContractError>;
+
+/// Reads the caller's word on `ask`'s prompt until the worker gives up on it. True only on
+/// "go". Once the worker has given up, it is "stop", whether or not a word comes.
+async fn read_word(ask: &mut GateAsk, word: impl Future<Output = GatedWord>, link: &Link) -> bool {
+    tokio::select! {
+        word = word => is_go(word, link),
+        () = ask.given_up() => false,
+    }
+}
+
 /// Whether the caller's word on a gated stream is "go". Anything else is "stop": a closed
 /// stream, a broken one, or a body that is neither (a contract violation, recorded).
-fn is_go(
-    word: Result<Option<Accepted<pb::ForkchoiceUpdatedGatedRequestBody>>, ContractError>,
-    link: &Link,
-) -> bool {
+fn is_go(word: GatedWord, link: &Link) -> bool {
     match word.ok().flatten().and_then(|word| word.body.step) {
         Some(GatedStep::Go(_)) => true,
         Some(GatedStep::Stop(_)) | None => false,
@@ -342,7 +351,8 @@ impl EngineService for EngineServer {
     /// The caller's hello and request are read before anything is sent. A request refused
     /// before the queue fails the call, as for `ForkchoiceUpdated`. Then this server's hello
     /// goes out, and the job is queued with a [`Gate`]. The stream ends at the caller's deadline
-    /// at the latest ([`CallEnds`]).
+    /// at the latest ([`CallEnds`]). The method ACL must allow this path for cl-chain, whose
+    /// forkchoiceUpdated sender calls nothing else (see the module docs).
     async fn forkchoice_updated_gated(
         &self,
         request: Request<Streaming<pb::ForkchoiceUpdatedGatedRequest>>,
@@ -717,9 +727,9 @@ struct CallerDeadline(Instant);
 struct CallEnds(Instant);
 
 /// A `grpc-timeout` value in the gRPC over HTTP/2 form. It is 1 to 8 ASCII digits, then one
-/// unit: `H`, `M`, `S`, `m`, `u` or `n`. Anything else is no timeout. tonic's server reads it the same way,
-/// except that `u64::from_str` also takes a leading `+`. Such a value gives no caller deadline
-/// here, and tonic's own timeout still bounds the call.
+/// unit: `H`, `M`, `S`, `m`, `u` or `n`. Anything else is no timeout. tonic's server reads it
+/// the same way, except that `u64::from_str` also takes a leading `+`. Such a value gives no
+/// caller deadline here, and tonic's own timeout still bounds the call.
 fn grpc_timeout(value: &[u8]) -> Option<Duration> {
     let (&unit, digits) = value.split_last()?;
     if !(1..=8).contains(&digits.len()) || !digits.iter().all(u8::is_ascii_digit) {
@@ -1601,5 +1611,18 @@ mod tests {
             let value = serde_json::json!({"status": "INVALID", "latestValidHash": hash});
             assert!(payload_status(&value).is_none(), "{hash}");
         }
+    }
+
+    /// The worker gives up on the caller's word at its bound, and no word has come. The relay
+    /// then reports "stop".
+    #[tokio::test(start_paused = true)]
+    async fn the_relay_reports_stop_once_the_worker_gives_up_on_the_word() {
+        let (gate, prompt) = queue::gate();
+        let worker = tokio::spawn(gate.ask());
+        let mut ask = prompt.prompted().await.expect("the worker asks");
+        let link = ipc::testkit::fixture::v1_link();
+        let word = read_word(&mut ask, std::future::pending(), &link).await;
+        assert!(!word, "the relay reported go once the worker had given up");
+        assert!(!worker.await.unwrap());
     }
 }
