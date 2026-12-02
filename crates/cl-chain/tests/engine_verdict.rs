@@ -8,7 +8,8 @@
 use cl_chain::core::DEFAULT_ENGINE_TIMEOUT;
 use cl_chain::engine::client::{
     new_payload_json, EngineSeq, NewPayloadClient, NewPayloadMetrics, MAX_NEW_PAYLOAD_JSON_BYTES,
-    NEW_PAYLOAD_CALL_TIMEOUT, NEW_PAYLOAD_V5_TIMEOUT,
+    NEW_PAYLOAD_CALL_TIMEOUT, NEW_PAYLOAD_RESPONSE_MARGIN, NEW_PAYLOAD_SEND_BY,
+    NEW_PAYLOAD_V5_TIMEOUT,
 };
 use cl_chain::engine::verdict::{self, ElVerdict, ExecutionStatus, ExecutionStatuses, Reason};
 use consensus_types::gloas::{
@@ -999,6 +1000,25 @@ fn the_waits_on_a_new_payload_call_end_in_order() {
         "the core's wait ({DEFAULT_ENGINE_TIMEOUT:?}) must end before cl-engine's newPayload \
          request deadline ({request_deadline:?})"
     );
+}
+
+/// The chain core's send-by for a newPayload call is the time cl-engine still sends it: the
+/// client's wait less the EL wait and cl-engine's margin (cl-chain's copy of the margin is
+/// cl-engine's own), 1.5 s.
+#[test]
+fn the_send_by_of_a_new_payload_call_is_cl_engine_s() {
+    assert_eq!(
+        NEW_PAYLOAD_RESPONSE_MARGIN,
+        cl_engine::server::RESPONSE_MARGIN,
+        "cl-chain's copy of cl-engine's margin"
+    );
+    assert_eq!(
+        NEW_PAYLOAD_SEND_BY,
+        NEW_PAYLOAD_CALL_TIMEOUT
+            - cl_engine::client::NEW_PAYLOAD_V5_TIMEOUT
+            - cl_engine::server::RESPONSE_MARGIN
+    );
+    assert_eq!(NEW_PAYLOAD_SEND_BY, Duration::from_millis(1500));
 }
 
 /// VALID must carry the submitted payload's `block_hash` as `latestValidHash` (`paris.md`,

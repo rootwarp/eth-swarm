@@ -20,10 +20,10 @@ use consensus_types::signing::{
 };
 use consensus_types::Minimal;
 use fork_choice::{
-    get_forkchoice_store, is_payload_verified, on_block, on_execution_payload_envelope, on_tick,
-    verify_execution_payload_envelope, DataAvailability, DataAvailabilityCheck, EnvelopeError,
-    Error, ExecutionEngine, NewPayloadRequestRef, PayloadImport, SignatureVerifier, StateProvider,
-    Store,
+    get_forkchoice_store, insert_verified_payload, is_payload_verified, on_block,
+    on_execution_payload_envelope, on_tick, verify_execution_payload_envelope, DataAvailability,
+    DataAvailabilityCheck, EnvelopeError, Error, ExecutionEngine, NewPayloadRequestRef,
+    PayloadImport, SignatureVerifier, StateProvider, Store,
 };
 use sha2::{Digest, Sha256};
 use ssz_types::FixedVector;
@@ -385,6 +385,45 @@ fn a_refused_execution_answer_leaves_the_payload_unverified() {
     assert!(!is_payload_verified(&chain.store, chain.root));
     assert_eq!(chain.store, before);
     assert_eq!(hooks.requests.borrow().len(), 1);
+}
+
+#[test]
+fn a_later_engine_answer_inserts_the_payload_of_a_block_of_the_store() {
+    let mut chain = chain(BUILDER);
+    let signed = envelope(&chain);
+    let hooks = Hooks::new(PayloadImport::Refused);
+    assert_eq!(
+        on_execution_payload_envelope(&mut chain.store, &hooks, &signed),
+        Err(Error::PayloadRefused(chain.root))
+    );
+    assert_eq!(
+        insert_verified_payload(&mut chain.store, chain.root),
+        Ok(())
+    );
+    assert!(is_payload_verified(&chain.store, chain.root));
+    // The same store as a handler whose engine answered at once.
+    let mut at_once = self::chain(BUILDER);
+    assert_eq!(
+        on_execution_payload_envelope(
+            &mut at_once.store,
+            &Hooks::new(PayloadImport::Valid),
+            &signed
+        ),
+        Ok(())
+    );
+    assert_eq!(chain.store, at_once.store);
+}
+
+#[test]
+fn a_later_engine_answer_for_an_unknown_block_leaves_the_store_unchanged() {
+    let mut chain = chain(BUILDER);
+    let unknown = Root::repeat_byte(0x42);
+    let before = chain.store.clone();
+    assert_eq!(
+        insert_verified_payload(&mut chain.store, unknown),
+        Err(Error::UnknownBlock(unknown))
+    );
+    assert_eq!(chain.store, before);
 }
 
 #[test]
