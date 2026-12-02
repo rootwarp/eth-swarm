@@ -14,8 +14,8 @@
 //! (backpressure), and at most [`QUEUE_DEPTH`] jobs wait for an earlier `seq`; past that a
 //! call fails with [`CallError::Overloaded`].
 //!
-//! Every job has a deadline for being sent, including while it waits for an earlier `seq`. A
-//! job is never sent after that deadline or after its caller has gone (the [`Queue::call`]
+//! Every job has a deadline for being sent (its send-by), including while it waits for an
+//! earlier `seq`. A job is never sent after it or after its caller has gone (the [`Queue::call`]
 //! future was dropped); it is checked right before it is sent. Its `seq` is still used up, so
 //! later jobs do not wait for it. Once a job is sent, the EL gets its full response timeout,
 //! counted from the send: time spent queued never shortens it (execution-apis `common.md`).
@@ -25,16 +25,17 @@
 //! send; a caller that stops waiting (dropped future) abandons its job, so it is never sent
 //! afterwards.
 //!
-//! Time bounds. One call can take up to twice its `timeout`: up to `timeout` waiting in the
-//! queue (and for the connection) before it is sent, then up to `timeout` for the EL's
-//! response. A caller that needs an end-to-end bound (for example the gRPC request deadline in
-//! [`crate::server`]) must allow for both, or treat a cut-off call as possibly applied.
+//! Time bounds. A job's send-by is `timeout` after it was queued ([`Queue::call`]), or earlier
+//! if its caller says so ([`Queue::call_by`]). One call can take its send-by wait, then up to
+//! `timeout` for the EL's response, so up to twice `timeout`. A caller that needs an end-to-end
+//! bound gives a send-by that leaves the whole response timeout inside it (forkchoiceUpdated
+//! with a caller deadline, [`crate::server`]), or treats a cut-off call as possibly applied.
 //!
 //! Gaps. A `seq` that will never be called (its request was rejected before reaching the
 //! queue) should be given back with [`Queue::release`]; later jobs then run without waiting.
 //! If a gap is never filled or released, it is skipped when any job waiting behind it reaches
-//! its deadline: that job is answered [`CallError::Timeout`] without being sent, and the queue
-//! advances to the lowest `seq` it holds. A missing `seq` that turns up after it was skipped
+//! its deadline, `timeout` after it was queued, whatever its send-by: that job is answered
+//! [`CallError::Timeout`] without being sent, and the queue advances to the lowest `seq` it holds. A missing `seq` that turns up after it was skipped
 //! fails with [`CallError::Sequence`] and is not sent, so nothing reaches the EL out of order.
 
 use crate::client::{CallError, Config, Session, StartError};
@@ -80,8 +81,11 @@ struct Job {
     seq: u64,
     method: String,
     params: Value,
-    /// Last moment the job may be sent.
+    /// `timeout` after the job was queued: when, held behind a missing `seq`, it makes the worker
+    /// skip that gap.
     deadline: Instant,
+    /// Last moment the job may be sent: `deadline`, or earlier ([`Queue::call_by`]).
+    send_by: Instant,
     /// The EL's response timeout, counted from the send.
     timeout: Duration,
     claim: Claim,
@@ -151,7 +155,24 @@ impl Queue {
         params: Value,
         timeout: Duration,
     ) -> Result<Value, CallError> {
+        self.call_by(seq, method, params, timeout, None).await
+    }
+
+    /// [`Queue::call`], with the job sent only up to `send_by` when given (and never later than
+    /// `timeout` after it was queued). Past it, an unsent job is answered [`CallError::Timeout`]
+    /// and nothing is sent, also if it had already passed. Once sent, the EL still gets the full
+    /// `timeout`. A job held behind a missing `seq` still makes the worker skip that gap only
+    /// `timeout` after it was queued, not at `send_by`.
+    pub async fn call_by(
+        &self,
+        seq: u64,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+        send_by: Option<Instant>,
+    ) -> Result<Value, CallError> {
         let deadline = Instant::now() + timeout;
+        let send_by = send_by.map_or(deadline, |at| at.min(deadline));
         let (reply, rx) = oneshot::channel();
         let claim = Claim::default();
         let job = Job {
@@ -159,17 +180,18 @@ impl Queue {
             method: method.to_owned(),
             params,
             deadline,
+            send_by,
             timeout,
             claim: claim.clone(),
             reply,
         };
-        match tokio::time::timeout_at(deadline, self.tx.send(Msg::Job(job))).await {
+        match tokio::time::timeout_at(send_by, self.tx.send(Msg::Job(job))).await {
             // The job never reached the worker, so it cannot be sent.
             Err(_) => return Err(CallError::Timeout),
             Ok(Err(_)) => return Err(CallError::Stopped),
             Ok(Ok(())) => {}
         }
-        await_reply(rx, deadline, &claim).await
+        await_reply(rx, send_by, &claim).await
     }
 
     /// Gives back `seq` without running anything for it, so later calls do not wait for it.
@@ -246,18 +268,18 @@ impl Queue {
     }
 }
 
-/// Waits for the worker's answer. At `deadline`, a job that has not been sent is abandoned
+/// Waits for the worker's answer. At `send_by`, a job that has not been sent is abandoned
 /// (the worker will not send it); one already sent keeps waiting for its response, which the
 /// worker bounds by the job's response timeout. Dropping the future abandons the job too.
 async fn await_reply(
     mut rx: oneshot::Receiver<Result<Value, CallError>>,
-    deadline: Instant,
+    send_by: Instant,
     claim: &Claim,
 ) -> Result<Value, CallError> {
     let _abandon_on_drop = AbandonOnDrop(claim);
     tokio::select! {
         result = &mut rx => return result.map_err(|_| CallError::Stopped)?,
-        () = tokio::time::sleep_until(deadline) => {}
+        () = tokio::time::sleep_until(send_by) => {}
     }
     if claim.abandon() {
         return Err(CallError::Timeout);
@@ -410,7 +432,7 @@ async fn execute(session: &Session, job: Job) {
         session,
         &job.method,
         &job.params,
-        job.deadline,
+        job.send_by,
         job.timeout,
         &job.claim,
         || job.reply.is_closed(),
@@ -423,31 +445,31 @@ async fn dispatch_at(
     session: &Session,
     method: &str,
     params: &Value,
-    deadline: Instant,
+    send_by: Instant,
     timeout: Duration,
     claim: &Claim,
     cancelled: impl Fn() -> bool,
 ) -> Result<Value, CallError> {
-    if Instant::now() >= deadline {
+    if Instant::now() >= send_by {
         return Err(CallError::Timeout);
     }
     // Nothing has been sent for this call yet, so reconnecting first is safe. The reconnect
-    // (generation bump, then the capability check) is bounded by this call's deadline.
+    // (generation bump, then the capability check) is bounded by this call's send-by.
     if !session.is_connected() {
-        match tokio::time::timeout_at(deadline, session.reconnect()).await {
+        match tokio::time::timeout_at(send_by, session.reconnect()).await {
             Err(_) => return Err(CallError::Timeout),
             Ok(Err(err)) => return Err(err.into()),
             Ok(Ok(())) => {}
         }
     }
     // Claimed once the connection is ready to take the request, right before the send: a
-    // caller that has gone or a deadline that passed while the connection was made ready
+    // caller that has gone or a send-by that passed while the connection was made ready
     // (reconnect included) sends nothing. After the claim the caller can no longer abandon
     // the job; the response gets the full timeout from the send, and a failure after this
     // point is the caller's result.
     session
-        .call_claimed(method, params, deadline, timeout, || {
-            !cancelled() && Instant::now() < deadline && claim.send()
+        .call_claimed(method, params, send_by, timeout, || {
+            !cancelled() && Instant::now() < send_by && claim.send()
         })
         .await
 }
@@ -551,6 +573,117 @@ mod tests {
             [2],
             "a call whose caller left was sent"
         );
+    }
+
+    /// Seq 2 waits behind seq 1, which the EL holds. Its send-by passes first: its caller is
+    /// answered then, long before its own deadline, and seq 2 is never sent, also once seq 1 is
+    /// done and the worker reaches it.
+    #[tokio::test]
+    async fn a_job_whose_send_by_passes_while_it_waits_is_answered_and_never_sent() {
+        let secret = test_secret([0x53; 32]);
+        let mock = MockEl::start(secret.expose_secret(), required_methods()).await;
+        let queue = queue_on(&mock, secret).await;
+        mock.hold_next();
+        let first = {
+            let queue = queue.clone();
+            tokio::spawn(async move {
+                queue
+                    .call(1, "engine_newPayloadV5", json!([1]), Duration::from_secs(5))
+                    .await
+            })
+        };
+        mock.wait_for_method("engine_newPayloadV5").await;
+        let started = std::time::Instant::now();
+        let send_by = Instant::now() + Duration::from_millis(200);
+        let answered = queue
+            .call_by(
+                2,
+                "engine_newPayloadV5",
+                json!([2]),
+                Duration::from_secs(5),
+                Some(send_by),
+            )
+            .await;
+        assert!(matches!(answered, Err(CallError::Timeout)), "{answered:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        mock.release();
+        assert_eq!(first.await.unwrap().unwrap()["status"], "VALID");
+        let value = queue
+            .call(3, "engine_newPayloadV5", json!([3]), Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(value["status"], "VALID");
+        assert_eq!(
+            payload_seqs(&mock),
+            [1, 3],
+            "seq 2 went out after its send-by"
+        );
+    }
+
+    /// Seq 2 waits behind a missing seq 1, and its send-by passes. The gap is still skipped only
+    /// at seq 2's deadline: seq 1 turning up after the send-by, before that deadline, runs in
+    /// order and is not refused as skipped.
+    #[tokio::test]
+    async fn a_passed_send_by_does_not_skip_an_earlier_missing_seq_before_the_deadline() {
+        let secret = test_secret([0x54; 32]);
+        let mock = MockEl::start(secret.expose_secret(), required_methods()).await;
+        let queue = queue_on(&mock, secret).await;
+        let send_by = Instant::now() + Duration::from_millis(100);
+        let answered = queue
+            .call_by(
+                2,
+                "engine_newPayloadV5",
+                json!([2]),
+                Duration::from_secs(5),
+                Some(send_by),
+            )
+            .await;
+        assert!(matches!(answered, Err(CallError::Timeout)), "{answered:?}");
+        // Well past the send-by, well before seq 2's deadline.
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let value = queue
+            .call(1, "engine_newPayloadV5", json!([1]), Duration::from_secs(5))
+            .await
+            .expect("seq 1 was skipped at seq 2's send-by");
+        assert_eq!(value["status"], "VALID");
+        let value = queue
+            .call(3, "engine_newPayloadV5", json!([3]), Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(value["status"], "VALID");
+        assert_eq!(payload_seqs(&mock), [1, 3]);
+    }
+
+    /// A job sent before its send-by gets its whole `timeout` for the EL's answer, counted from
+    /// the send: an answer after the send-by, inside the timeout, comes back.
+    #[tokio::test]
+    async fn a_job_sent_before_its_send_by_gets_its_full_timeout_for_the_answer() {
+        let secret = test_secret([0x55; 32]);
+        let mock = MockEl::start(secret.expose_secret(), required_methods()).await;
+        let queue = queue_on(&mock, secret).await;
+        mock.set_method_delay("engine_newPayloadV5", Duration::from_secs(1));
+        let started = std::time::Instant::now();
+        let value = queue
+            .call_by(
+                1,
+                "engine_newPayloadV5",
+                json!([1]),
+                Duration::from_secs(3),
+                Some(Instant::now() + Duration::from_millis(500)),
+            )
+            .await
+            .expect("the answer after the send-by was cut off");
+        assert_eq!(value["status"], "VALID");
+        assert!(
+            started.elapsed() >= Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(payload_seqs(&mock), [1]);
     }
 
     /// Polls `fut` once.

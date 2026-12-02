@@ -860,25 +860,21 @@ async fn a_longer_grpc_timeout_is_capped_at_the_method_deadline() {
 /// A caller's `grpc-timeout` shorter than the method's request deadline is honored: the call
 /// ends (`CANCELLED`) at the caller's timeout, though the EL answers well inside the deadline, as
 /// the same call without the header shows. Sent raw, so the server's answer is what comes back,
-/// not tonic's client giving up at the same moment.
+/// not tonic's client giving up at the same moment. On newPayload: a forkchoiceUpdated whose
+/// caller waits less than its EL wait is never sent, and is answered at once instead
+/// ([`a_forkchoice_updated_whose_caller_waits_less_than_the_el_wait_is_answered_at_once_unsent`]).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_shorter_grpc_timeout_ends_the_call_before_the_method_deadline() {
-    let running = start(acl(me(), &[FORKCHOICE]), Limits::default()).await;
+    let running = start(acl(me(), &[NEW_PAYLOAD]), Limits::default()).await;
     running
         .mock
-        .set_method_delay(FORKCHOICE_UPDATED_V4, LATE_EL_ANSWER);
-    running.mock.push_result(forkchoice_valid());
-    running.mock.push_result(forkchoice_valid());
+        .set_method_delay(NEW_PAYLOAD_V5, LATE_EL_ANSWER);
+    running.mock.push_result(payload_valid());
+    running.mock.push_result(payload_valid());
+    let payload = |seq| grpc_message(&new_payload(seq, br#"[{"blockNumber":"0x1"}]"#.to_vec()));
 
     let started = std::time::Instant::now();
-    let (answered, _) = raw_request(
-        &running.path,
-        FORKCHOICE,
-        None,
-        grpc_message(&forkchoice_updated(1)),
-        false,
-    )
-    .await;
+    let (answered, _) = raw_request(&running.path, NEW_PAYLOAD, None, payload(1), false).await;
     assert!(
         started.elapsed() >= LATE_EL_ANSWER,
         "{:?}",
@@ -886,7 +882,7 @@ async fn a_shorter_grpc_timeout_ends_the_call_before_the_method_deadline() {
     );
     assert_eq!(answered.status, http::StatusCode::OK);
     assert_eq!(answered.grpc_status.as_deref(), Some("0"), "OK");
-    let reply = pb::ForkchoiceUpdatedResponse::decode(&answered.body[5..]).unwrap();
+    let reply = pb::NewPayloadResponse::decode(&answered.body[5..]).unwrap();
     assert!(reply.error.is_none(), "{:?}", reply.error);
     assert_eq!(
         reply.status.map(|status| status.status),
@@ -896,14 +892,7 @@ async fn a_shorter_grpc_timeout_ends_the_call_before_the_method_deadline() {
     let caller = Duration::from_millis(300);
     let header = format!("{}m", caller.as_millis());
     let started = std::time::Instant::now();
-    let (cut, _) = raw_request(
-        &running.path,
-        FORKCHOICE,
-        Some(&header),
-        grpc_message(&forkchoice_updated(2)),
-        false,
-    )
-    .await;
+    let (cut, _) = raw_request(&running.path, NEW_PAYLOAD, Some(&header), payload(2), false).await;
     let elapsed = started.elapsed();
     assert_eq!(cut.status, http::StatusCode::OK);
     assert_eq!(cut.grpc_status.as_deref(), Some("1"), "CANCELLED");

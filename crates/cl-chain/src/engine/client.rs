@@ -14,9 +14,11 @@
 //! - **The wait.** The request asks for no raised wait (`timeout_ms` 0), so cl-engine gives the
 //!   EL the spec's 8 s ([`FORKCHOICE_UPDATED_TIMEOUT`]) and answers by its end: with the EL's
 //!   status, or `EngineError` `TIMEOUT`. The sender waits longer for that answer,
-//!   [`FCU_CALL_TIMEOUT`] (10 s), so an answer the EL gives within cl-engine's wait, an
-//!   `INVALID` included, reaches the caller and is not lost and retried. A call still running at
-//!   10 s (held in cl-engine's queue first, or a stuck cl-engine) is lost.
+//!   [`FCU_CALL_TIMEOUT`] (10 s), and sends that wait as the request's `grpc-timeout`: cl-engine
+//!   sends a call held in its queue to the EL only while the EL's answer can still come back
+//!   inside it, else answers `TIMEOUT` unsent (retried below; nothing reached the EL). So an
+//!   answer the EL gives, an `INVALID` included, reaches the caller and is not lost and retried.
+//!   Only a call still running at 10 s (a stuck cl-engine) is lost.
 //! - **Retries.** A failure on the way to the EL is retried with the latest arguments (the
 //!   failed ones, unless newer ones came), after a backoff that doubles from [`BACKOFF_MIN`] to
 //!   [`BACKOFF_MAX`] and resets after an answer. Those failures are: no connection to
@@ -79,11 +81,13 @@ pub const CALL_TIMEOUT: Duration = Duration::from_secs(6);
 pub const FORKCHOICE_UPDATED_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// How long [`FcuSender`] waits for cl-engine's answer to one forkchoiceUpdated call, from the
-/// send, before the call counts as lost in transport. It is longer than cl-engine's wait for the
-/// EL ([`FORKCHOICE_UPDATED_TIMEOUT`]), so cl-engine answers first: the EL's status, an
-/// `INVALID` included, or its own `TIMEOUT`. Only a call still running at 10 s, held in
-/// cl-engine's queue or by a cl-engine stuck past the EL wait, is lost here: retried with the
-/// latest arguments, and the EL may still have applied it. cl-engine's request deadline for
+/// send, before the call counts as lost in transport. It is sent as the request's
+/// `grpc-timeout`, and is longer than cl-engine's wait for the EL
+/// ([`FORKCHOICE_UPDATED_TIMEOUT`]): cl-engine sends a queued call only while that wait (and a
+/// margin for the trip back) still ends inside this one, else it answers `TIMEOUT` unsent. So
+/// cl-engine answers first: the EL's status, an `INVALID` included, or its own `TIMEOUT`. Only a
+/// call still running at 10 s, held by a stuck cl-engine, is lost here: retried with the latest
+/// arguments, and the EL may still have applied it. cl-engine's request deadline for
 /// forkchoiceUpdated is longer (its `FORKCHOICE_UPDATED_REQUEST_TIMEOUT`, 12 s; the other
 /// methods keep 10 s), so it never ends such a call at the same moment as this wait.
 pub const FCU_CALL_TIMEOUT: Duration = Duration::from_secs(10);
@@ -392,7 +396,10 @@ impl Task {
         }
         let seq = self.seq.next();
         self.metrics.sent.inc();
-        let call = client.forkchoice_updated(args.request(seq));
+        let mut request = tonic::Request::new(args.request(seq));
+        // cl-engine sends the call to the EL only while its answer can still come back in time.
+        request.set_timeout(FCU_CALL_TIMEOUT);
+        let call = client.forkchoice_updated(request);
         let response = match tokio::time::timeout(FCU_CALL_TIMEOUT, call).await {
             Ok(Ok(response)) => response.into_inner(),
             Ok(Err(status)) => {
