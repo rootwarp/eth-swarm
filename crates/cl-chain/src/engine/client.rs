@@ -935,8 +935,9 @@ impl NewPayloadClient {
         let Some(data) = new_payload_json(envelope, bid) else {
             return not_verified(Reason::Malformed);
         };
-        let Some(mut client) = self.connection(deadline).await else {
-            return not_verified(Reason::Connect);
+        let mut client = match self.connection(deadline).await {
+            Ok(client) => client,
+            Err(reason) => return not_verified(reason),
         };
         let seq = self.seq.next();
         let mut request = tonic::Request::new(pb::NewPayloadRequest {
@@ -985,27 +986,31 @@ impl NewPayloadClient {
     /// The open connection, or a new one opened by `deadline`. One call at a time opens it: a
     /// call that finds none waits for the attempt under way, if any, and takes its outcome (its
     /// connection, or none if it failed) rather than open one of its own. The wait ends with that
-    /// attempt, so no call's RPC runs under it.
+    /// attempt, so no call's RPC runs under it. It ends at `deadline` too ([`Reason::Timeout`]):
+    /// that attempt is bounded by its own call's deadline, not this one's. No connection is
+    /// [`Reason::Connect`].
     async fn connection(
         &self,
         deadline: tokio::time::Instant,
-    ) -> Option<EngineServiceClient<Channel>> {
+    ) -> Result<EngineServiceClient<Channel>, Reason> {
         let failed_before = {
             let shared = self.lock();
             if let Some(open) = &shared.client {
-                return Some(open.clone());
+                return Ok(open.clone());
             }
             shared.failed
         };
-        let _opening = self.opening.lock().await;
+        let Ok(_opening) = tokio::time::timeout_at(deadline, self.opening.lock()).await else {
+            return Err(Reason::Timeout);
+        };
         {
             let shared = self.lock();
             if let Some(open) = &shared.client {
-                return Some(open.clone());
+                return Ok(open.clone());
             }
             if shared.failed != failed_before {
                 // The attempt this call waited for failed.
-                return None;
+                return Err(Reason::Connect);
             }
         }
         let connect = ipc::uds::connect_path(&self.socket, self.expected_uid);
@@ -1013,7 +1018,7 @@ impl NewPayloadClient {
             Ok(Ok(channel)) => {
                 let client = EngineServiceClient::new(channel);
                 self.lock().client = Some(client.clone());
-                Some(client)
+                Ok(client)
             }
             failed => {
                 self.lock().failed += 1;
@@ -1026,7 +1031,7 @@ impl NewPayloadClient {
                     error,
                     "newPayload: cl-engine did not accept"
                 );
-                None
+                Err(Reason::Connect)
             }
         }
     }
