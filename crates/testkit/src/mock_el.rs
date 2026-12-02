@@ -47,6 +47,13 @@ pub enum Reply {
     Accepted,
     /// Return VALID after this duration (Tokio clock, controllable with paused time).
     Delay(Duration),
+    /// Return INVALID with a chosen latestValidHash after `delay` (Tokio clock, as [`Reply::Delay`]).
+    InvalidAfter {
+        /// How long the answer takes.
+        delay: Duration,
+        /// Latest valid ancestor, or unknown.
+        lvh: Option<[u8; 32]>,
+    },
     /// Close the connection without an HTTP or JSON-RPC reply.
     Drop,
     /// HTTP 200 with an incomplete JSON document.
@@ -282,6 +289,14 @@ async fn handle(
         Reply::Delay(duration) => {
             tokio::time::sleep(duration).await;
             (ValidationStatus::Valid, Some(hash), None)
+        }
+        Reply::InvalidAfter { delay, lvh } => {
+            tokio::time::sleep(delay).await;
+            (
+                ValidationStatus::Invalid,
+                lvh.map(FixedData),
+                Some("scripted invalid payload".to_owned()),
+            )
         }
         Reply::Valid => (ValidationStatus::Valid, Some(hash), None),
         Reply::Invalid { lvh } => (

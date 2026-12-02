@@ -18,6 +18,9 @@
 //! - Requests the EL could not take as specified are refused before the queue (and their `seq`
 //!   released): lengths of `DATA` fields, at most 128 versioned hashes per getBlobs, and a
 //!   caller's `timeout_ms` only ever raises the spec wait (up to the method's request deadline).
+//! - A forkchoiceUpdated whose caller sent a `grpc-timeout` is sent to the EL only while its
+//!   whole EL wait can end inside that timeout; otherwise it is answered `TIMEOUT` unsent. The
+//!   timeout counts only up to the method's request deadline.
 //! - Errors and logs carry codes, UIDs and fixed text: never the secret or a payload.
 //!
 //! The socket itself comes from [`ipc::uds::bind`] (owned directory, stale socket removed only
@@ -162,6 +165,7 @@ impl EngineService for EngineServer {
         request: Request<pb::ForkchoiceUpdatedRequest>,
     ) -> Result<Response<pb::ForkchoiceUpdatedResponse>, Status> {
         self.admit(&request)?;
+        let caller = request.extensions().get::<CallerDeadline>().copied();
         let req = request.into_inner();
         let version = req
             .payload_attributes
@@ -186,7 +190,12 @@ impl EngineService for EngineServer {
             spec_timeout(method),
             self.forkchoice_max_wait,
         );
-        match self.queue.call(req.seq, method, params, timeout).await {
+        let send_by = caller.map(|CallerDeadline(at)| forkchoice_send_by(at, timeout));
+        match self
+            .queue
+            .call_by(req.seq, method, params, timeout, send_by)
+            .await
+        {
             Ok(result) => {
                 // `payloadId` is `DATA|null`, 8 bytes (paris.md): anything else is malformed.
                 let decoded = result
@@ -336,11 +345,27 @@ impl EngineService for EngineServer {
 const FORKCHOICE_UPDATED_PATH: &str = "/ethswarm.engine.v1.EngineService/ForkchoiceUpdated";
 
 /// forkchoiceUpdated's request deadline by default ([`Limits::forkchoice_updated_timeout`]):
-/// 12 s. The EL is given 8 s ([`FORKCHOICE_UPDATED_TIMEOUT`]) and cl-chain waits 10 s for the
-/// answer (its `FCU_CALL_TIMEOUT`), so cl-engine answers a call it sends at once within the
-/// caller's wait. A call held longer (first in the queue, or by a stuck server) is given up by
-/// the caller at 10 s and only ended here after that: never by both at the same moment.
+/// 12 s. The EL is given 8 s ([`FORKCHOICE_UPDATED_TIMEOUT`]). cl-chain waits 10 s for the
+/// answer (its `FCU_CALL_TIMEOUT`) and sends that wait as `grpc-timeout`. tonic then ends the
+/// call 10 s after this server reads it. A queued call is sent only if its EL wait and
+/// [`RESPONSE_MARGIN`] fit inside the header. So it ends by about 9.5 s, unless this server is
+/// stuck. 12 s bounds only a caller that sends no header.
 pub const FORKCHOICE_UPDATED_REQUEST_TIMEOUT: Duration = Duration::from_secs(12);
+
+/// What a queued forkchoiceUpdated with a caller deadline keeps free after its whole EL wait: the
+/// trip back to the caller, and the caller's clock having started its wait before this server
+/// read the `grpc-timeout`. Public so that cl-chain's tests can pin it inside its sender's wait.
+pub const RESPONSE_MARGIN: Duration = Duration::from_millis(500);
+
+/// The last moment a forkchoiceUpdated may be sent for a caller that waits until `caller`: its
+/// EL wait `timeout` and [`RESPONSE_MARGIN`] still fit before then. Already past (saturating) if
+/// they never fit. Only forkchoiceUpdated has one: cl-chain's newPayload wait is its 6 s EL wait,
+/// so no queue wait would fit, and a newPayload that times out is `NotVerified`, never `Valid`.
+fn forkchoice_send_by(caller: Instant, timeout: Duration) -> Instant {
+    caller
+        .checked_sub(timeout.saturating_add(RESPONSE_MARGIN))
+        .unwrap_or_else(Instant::now)
+}
 
 /// Caps on the engine socket.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -357,10 +382,12 @@ pub struct Limits {
     /// but forkchoiceUpdated ([`Limits::forkchoice_updated_timeout`]). A queued engine call can
     /// take up to twice its own timeout (queue wait, then the EL's response; see
     /// [`crate::queue`]), so a request cut off here may still reach the EL: the caller must treat
-    /// it as possibly applied.
+    /// it as possibly applied. The exception is a forkchoiceUpdated with a caller `grpc-timeout`:
+    /// it is sent only while its answer can still reach that caller ([`RESPONSE_MARGIN`]).
     pub request_timeout: Duration,
-    /// [`Limits::request_timeout`] for forkchoiceUpdated alone, longer than the caller's own wait
-    /// for the answer ([`FORKCHOICE_UPDATED_REQUEST_TIMEOUT`]). The other methods keep the shared
+    /// [`Limits::request_timeout`] for forkchoiceUpdated alone
+    /// ([`FORKCHOICE_UPDATED_REQUEST_TIMEOUT`]). It ends the call of a caller that sends no
+    /// `grpc-timeout`; a longer header is capped at it. The other methods keep the shared
     /// deadline, so a request of theirs is not held longer.
     pub forkchoice_updated_timeout: Duration,
     /// A connection that sends nothing for this long is closed.
@@ -430,7 +457,8 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 /// Ends each request at its method's deadline ([`Limits::request_deadline`]), from its headers
 /// through reading its body to the response, with the answer tonic's own server timeout gives:
 /// the error [`tonic::TimeoutExpired`], which tonic sends as `CANCELLED`. A `grpc-timeout` the
-/// caller sends still applies too (tonic's, outside this layer).
+/// caller sends still applies too (tonic's, outside this layer). One that parses is also handed
+/// to the handler as a [`CallerDeadline`], capped at the method's deadline.
 #[derive(Clone, Copy, Debug)]
 struct DeadlineLayer(Limits);
 
@@ -466,8 +494,19 @@ where
         self.inner.poll_ready(cx).map_err(Into::into)
     }
 
-    fn call(&mut self, request: http::Request<B>) -> Self::Future {
-        let deadline = Instant::now() + self.limits.request_deadline(request.uri().path());
+    fn call(&mut self, mut request: http::Request<B>) -> Self::Future {
+        let now = Instant::now();
+        let limit = self.limits.request_deadline(request.uri().path());
+        let deadline = now + limit;
+        // The method's deadline ends the call, so a longer caller wait counts only up to it.
+        let caller = request
+            .headers()
+            .get("grpc-timeout")
+            .and_then(|value| grpc_timeout(value.as_bytes()))
+            .and_then(|wait| now.checked_add(wait.min(limit)));
+        if let Some(caller) = caller {
+            request.extensions_mut().insert(CallerDeadline(caller));
+        }
         let call = self.inner.call(request);
         Box::pin(async move {
             match tokio::time::timeout_at(deadline, call).await {
@@ -476,6 +515,34 @@ where
             }
         })
     }
+}
+
+/// When the caller stops waiting for its answer: its `grpc-timeout` from when [`DeadlineLayer`]
+/// read it, capped at the method's request deadline.
+#[derive(Clone, Copy, Debug)]
+struct CallerDeadline(Instant);
+
+/// A `grpc-timeout` value in the gRPC over HTTP/2 form: 1 to 8 ASCII digits, then one unit, `H`,
+/// `M`, `S`, `m`, `u` or `n`. Anything else is no timeout. tonic's server reads it the same way,
+/// except that `u64::from_str` also takes a leading `+`. Such a value gives no caller deadline
+/// here, and tonic's own timeout still bounds the call.
+fn grpc_timeout(value: &[u8]) -> Option<Duration> {
+    let (&unit, digits) = value.split_last()?;
+    if !(1..=8).contains(&digits.len()) || !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let n = digits
+        .iter()
+        .fold(0_u64, |n, digit| n * 10 + u64::from(digit - b'0'));
+    Some(match unit {
+        b'H' => Duration::from_secs(n * 3600),
+        b'M' => Duration::from_secs(n * 60),
+        b'S' => Duration::from_secs(n),
+        b'm' => Duration::from_millis(n),
+        b'u' => Duration::from_micros(n),
+        b'n' => Duration::from_nanos(n),
+        _ => return None,
+    })
 }
 
 /// Accepts connections; only a peer whose `SO_PEERCRED` UID is a caller, while a connection
@@ -1193,6 +1260,59 @@ mod tests {
             Duration::from_secs(10)
         );
         assert_eq!(timeout_of(u32::MAX, spec, Duration::from_secs(1)), spec);
+    }
+
+    /// A caller's `grpc-timeout` parses by tonic's server rules, up to 8 digits and one of the six
+    /// units, except for a sign. Anything else (9 digits, no unit, a sign, a fraction, a space) is
+    /// no timeout.
+    #[test]
+    fn a_grpc_timeout_is_read_by_tonics_rules_except_a_sign() {
+        for (value, want) in [
+            ("1H", Duration::from_secs(3600)),
+            ("2M", Duration::from_secs(120)),
+            ("10S", Duration::from_secs(10)),
+            ("300m", Duration::from_millis(300)),
+            ("10000000u", Duration::from_secs(10)),
+            ("7n", Duration::from_nanos(7)),
+            ("99999999H", Duration::from_secs(99_999_999 * 3600)),
+            ("00000001S", Duration::from_secs(1)),
+            ("0m", Duration::ZERO),
+        ] {
+            assert_eq!(grpc_timeout(value.as_bytes()), Some(want), "{value:?}");
+        }
+        for value in [
+            "123456789S",
+            "000000001S",
+            "15",
+            "15s",
+            "-1S",
+            // tonic takes the sign (1 s); the spec form is digits only, so no caller deadline.
+            "+1S",
+            "1.5S",
+            " 1S",
+            "1S ",
+            "1SS",
+            "S",
+            "",
+            "\u{0661}S",
+        ] {
+            assert_eq!(grpc_timeout(value.as_bytes()), None, "{value:?}");
+        }
+    }
+
+    /// A forkchoiceUpdated for a caller that waits until `caller` may be sent until its EL wait
+    /// and [`RESPONSE_MARGIN`] would end there. For a 10 s caller and an 8 s EL wait, that is 1.5 s
+    /// after the request came. A caller that waits less than that has a send-by already past.
+    #[test]
+    fn a_forkchoice_send_by_leaves_the_el_wait_and_the_margin_inside_the_caller_wait() {
+        let now = Instant::now();
+        let (wait, el) = (Duration::from_secs(10), Duration::from_secs(8));
+        assert_eq!(
+            forkchoice_send_by(now + wait, el),
+            now + Duration::from_millis(1500)
+        );
+        let short = forkchoice_send_by(now + Duration::from_millis(300), el);
+        assert!(short <= Instant::now(), "{short:?}");
     }
 
     /// execution-apis timeouts: newPayloadV5 6 s (amsterdam.md), newPayloadV4 8 s (prague.md),
