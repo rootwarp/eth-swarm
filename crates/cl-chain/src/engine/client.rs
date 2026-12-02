@@ -894,7 +894,15 @@ pub struct NewPayloadClient {
     shared: Mutex<Shared>,
     /// Held by the one call that is opening the connection, and only while it does.
     opening: tokio::sync::Mutex<()>,
+    /// [`Self::with_checked_hook`]: none in a build without the `test-hooks` feature.
+    #[cfg(feature = "test-hooks")]
+    checked: Option<CheckedHook>,
 }
+
+/// A hook that a newPayload call runs and waits for once it passed its deadline check
+/// ([`NewPayloadClient::with_checked_hook`]).
+#[cfg(feature = "test-hooks")]
+type CheckedHook = Box<dyn Fn() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
 /// The connection [`NewPayloadClient`]'s calls share.
 #[derive(Default)]
@@ -922,7 +930,23 @@ impl NewPayloadClient {
             metrics,
             shared: Mutex::default(),
             opening: tokio::sync::Mutex::new(()),
+            #[cfg(feature = "test-hooks")]
+            checked: None,
         }
+    }
+
+    /// The same client with `hook` as its checked hook, in place of an earlier one. A test
+    /// seam: each call that has its connection and passed its deadline check runs `hook` and
+    /// waits for it, before it takes its `seq` and builds its request. So a test on the paused
+    /// clock can move the clock between the check and the request's `grpc-timeout`.
+    #[cfg(feature = "test-hooks")]
+    #[must_use]
+    pub fn with_checked_hook<F>(mut self, hook: impl Fn() -> F + Send + Sync + 'static) -> Self
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        self.checked = Some(Box::new(move || Box::pin(hook())));
+        self
     }
 
     /// Sends `envelope`, whose committed bid is `bid`, to the EL, and gives its verdict (see
@@ -965,6 +989,10 @@ impl NewPayloadClient {
         let now = tokio::time::Instant::now();
         if now >= deadline {
             return not_verified(Reason::Timeout);
+        }
+        #[cfg(feature = "test-hooks")]
+        if let Some(hook) = &self.checked {
+            hook().await;
         }
         let seq = self.seq.next();
         let mut request = tonic::Request::new(pb::NewPayloadRequest {

@@ -969,6 +969,95 @@ async fn a_call_past_its_deadline_once_connected_takes_no_seq() {
     assert_eq!(seqs, [1, 2], "the late call took a seq it never sent");
 }
 
+/// The same once the deadline has passed, not only at it. As above, but the second call is
+/// polled again 1 ms after its deadline. It finds the connection then, and ends with no verdict
+/// (`Timeout`), unsent. A third call is then sent with `seq` 2. A check that refused a call at
+/// its deadline only would let this one take `seq` 2 and never send it.
+#[tokio::test(start_paused = true)]
+async fn a_call_connected_after_its_deadline_has_passed_takes_no_seq() {
+    let _frozen = freeze();
+    let s = setup();
+    let (first, second, third) = (block(1, 0), block(2, 1), block(3, 2));
+    s.mock.answer(Duration::ZERO, Answer::Valid);
+    let opening = s.client.new_payload(&first.envelope, &first.bid);
+    tokio::pin!(opening);
+    assert!(poll_once(opening.as_mut()).await.is_pending(), "connecting");
+
+    let start = Instant::now();
+    let late = s.client.new_payload(&second.envelope, &second.bid);
+    tokio::pin!(late);
+    assert!(poll_once(late.as_mut()).await.is_pending());
+    let verdict = within_wall(opening, WALL_LIMIT)
+        .await
+        .unwrap_or_else(|| panic!("no verdict for the first call"));
+    assert_eq!(verdict, ElVerdict::Valid);
+    let past = CLIENT_WAIT + Duration::from_millis(1);
+    tokio::time::advance(past).await;
+    let verdict = within_wall(late, WALL_LIMIT)
+        .await
+        .unwrap_or_else(|| panic!("no verdict past its deadline"));
+    assert_eq!(verdict, ElVerdict::NotVerified(Reason::Timeout));
+    assert_eq!(start.elapsed(), past);
+    assert_eq!(s.mock.seen().len(), 1, "the late call was sent");
+
+    let verdict = s.send(&third, Duration::ZERO, Answer::Valid).await;
+    assert_eq!(verdict, ElVerdict::Valid);
+    let seqs: Vec<u64> = s.mock.seen().iter().map(|req| req.seq).collect();
+    assert_eq!(seqs, [1, 2], "the late call took a seq it never sent");
+}
+
+/// The deadline check of a connected call and its `grpc-timeout` read the clock once: the
+/// header carries the time left at the check. The connection takes 2 s on the frozen clock, as
+/// in the test of the time spent connecting. Then the client's checked hook, which runs once the
+/// call has passed its check, notes the time and moves the clock 1 s more before the call takes
+/// its `seq`. The request still carries the 6 s left at the check. A second read of the clock
+/// for the header would give the 5 s left after the hook.
+#[tokio::test(start_paused = true)]
+async fn the_grpc_timeout_is_the_time_left_at_the_deadline_check() {
+    let _frozen = freeze();
+    let s = setup();
+    let (connecting, after_check) = (Duration::from_secs(2), Duration::from_secs(1));
+    let checks = Arc::new(Mutex::new(Vec::new()));
+    let noted = Arc::clone(&checks);
+    let client = NewPayloadClient::new(
+        s.dir.path().join("engine.sock"),
+        uid(),
+        s.seq.clone(),
+        s.metrics.clone(),
+    )
+    .with_checked_hook(move || {
+        noted.lock().unwrap().push(Instant::now());
+        tokio::time::advance(after_check)
+    });
+    let block = block(1, 0);
+    s.mock.answer(Duration::ZERO, Answer::Valid);
+    let start = Instant::now();
+    let deadline = start + CLIENT_WAIT;
+    let call = client.new_payload(&block.envelope, &block.bid);
+    tokio::pin!(call);
+    assert!(poll_once(call.as_mut()).await.is_pending(), "connecting");
+    tokio::time::advance(connecting).await;
+    let verdict = within_wall(call, WALL_LIMIT).await.expect("a verdict");
+    assert_eq!(verdict, ElVerdict::Valid);
+    assert_eq!(start.elapsed(), connecting + after_check);
+
+    let checks = checks.lock().unwrap().clone();
+    assert_eq!(
+        checks,
+        [start + connecting],
+        "the hook runs once, at the check"
+    );
+    let at_check = deadline.saturating_duration_since(checks[0]);
+    assert_eq!(at_check, CLIENT_WAIT - connecting);
+    let headers = s.mock.grpc_timeouts.lock().unwrap().clone();
+    assert_eq!(headers.len(), 1, "{headers:?}");
+    assert_eq!(
+        headers[0].as_deref().and_then(grpc_timeout),
+        Some(at_check),
+        "the time left at the check, not after the hook: {headers:?}"
+    );
+}
+
 /// One newPayload call has four waits, and they end in this order. cl-engine's wait for the EL
 /// ends first, with its margin for the trip back (cl-chain's copy of the EL wait is
 /// cl-engine's own). The client's wait ends next. It goes out as the request's `grpc-timeout`,
