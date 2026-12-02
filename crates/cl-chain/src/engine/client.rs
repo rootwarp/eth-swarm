@@ -15,10 +15,11 @@
 //!   EL the spec's 8 s ([`FORKCHOICE_UPDATED_TIMEOUT`]) and answers by its end. It answers with
 //!   the EL's status, or `EngineError` `TIMEOUT`. The sender waits longer for that answer:
 //!   [`FCU_CALL_TIMEOUT`] (10 s). It sends that wait as the request's `grpc-timeout`. cl-engine
-//!   sends a queued call to the EL only while the EL's answer can still come back inside it.
-//!   Otherwise it answers `TIMEOUT` unsent (retried below; nothing reached the EL).
-//!   So an answer the EL gives, an `INVALID` included, reaches the caller and is not lost and
-//!   retried. Only a call still running at 10 s (a stuck cl-engine) is lost.
+//!   sends a queued call to the EL only while the EL's wait and a 0.5 s margin fit inside it.
+//!   Otherwise it answers `TIMEOUT` unsent (retried below; nothing reached the EL). So a call
+//!   sent in time has 0.5 s to spare for the trip back, an `INVALID` included. The margin is a
+//!   budget for transport and scheduling, not a bound on them. A call still running at 10 s is
+//!   lost: a stuck cl-engine, or a trip back slower than the margin.
 //! - **The gate.** Each call is a `ForkchoiceUpdatedGated` stream. cl-engine queues it as it
 //!   queues a `ForkchoiceUpdated`. Right before the send to the EL, cl-engine prompts: "ready".
 //!   The task answers under the slot's lock, the lock that [`ForkchoiceSink::halt`] takes. It
@@ -108,11 +109,12 @@ pub const FORKCHOICE_UPDATED_TIMEOUT: Duration = Duration::from_secs(8);
 /// send. After that the call counts as lost in transport. It is sent as the request's
 /// `grpc-timeout`. It is longer than cl-engine's wait for the EL ([`FORKCHOICE_UPDATED_TIMEOUT`]).
 /// cl-engine sends a queued call only while that wait, and a margin for the trip back, still
-/// end inside this one. Otherwise it answers `TIMEOUT` unsent. So cl-engine answers first: the
-/// EL's status, an `INVALID` included, or its own `TIMEOUT`. Only a call still running at 10 s
-/// is lost here, held by a stuck cl-engine. It is retried with the latest arguments, and the EL
-/// may still have applied it. With this header, tonic ends the call 10 s after cl-engine reads
-/// it. A call sent to the EL ends by about 9.5 s, unless cl-engine is stuck. cl-engine's caller
+/// end inside this one. Otherwise it answers `TIMEOUT` unsent. So a call sent in time has 0.5 s
+/// to spare for the trip back of cl-engine's answer: the EL's status, an `INVALID` included, or
+/// its own `TIMEOUT`. The margin is a budget for transport and scheduling, not a bound on them.
+/// A call still running at 10 s is lost here. It is retried with the latest arguments, and the
+/// EL may still have applied it. With this header, tonic ends the call 10 s after cl-engine
+/// reads it. cl-engine's EL wait for a call sent in time ends by about 9.5 s. cl-engine's caller
 /// deadline is the shorter of the caller's wait and its 12 s forkchoiceUpdated request deadline.
 /// Here that is this 10 s wait.
 pub const FCU_CALL_TIMEOUT: Duration = Duration::from_secs(10);
@@ -578,7 +580,7 @@ impl Task {
             words.try_send(frame).map_err(|_| Broken::Closed)?;
         }
         let mut call = tonic::Request::new(ReceiverStream::new(frames));
-        // cl-engine sends the call to the EL only while its answer can still come back in time.
+        // cl-engine sends the call only while the EL's wait and its margin fit in this header.
         call.set_timeout(FCU_CALL_TIMEOUT);
         let mut replies = client
             .forkchoice_updated_gated(call)
@@ -720,12 +722,12 @@ pub const NEW_PAYLOAD_V5_TIMEOUT: Duration = Duration::from_secs(6);
 /// to cl-engine and cl-engine's answer together. The time left goes out as the request's
 /// `grpc-timeout`. cl-engine sends a queued call only while the EL's wait
 /// ([`NEW_PAYLOAD_V5_TIMEOUT`]) and a margin for the trip back fit inside it. Otherwise it
-/// answers `TIMEOUT` unsent. So a call sent to the EL is answered before the client gives up,
-/// an `INVALID` included. 6 s for the EL and 0.5 s of margin leave 1.5 s of queue wait. The
-/// chain core waits as long ([`DEFAULT_ENGINE_TIMEOUT`](crate::core::DEFAULT_ENGINE_TIMEOUT)).
-/// The worst case is a stuck EL. An envelope that comes 6 s into its slot then holds the core
-/// until 14 s. That is 2 s past the next slot's proposal. It is 1 s before that slot's
-/// attestations are due (3 s into it).
+/// answers `TIMEOUT` unsent. So a call sent in time has 0.5 s to spare for the trip back, an
+/// `INVALID` included. The margin is a budget for transport and scheduling, not a bound on
+/// them. 6 s for the EL and 0.5 s of margin leave 1.5 s of queue wait. The chain core waits as
+/// long ([`DEFAULT_ENGINE_TIMEOUT`](crate::core::DEFAULT_ENGINE_TIMEOUT)). With a stuck EL, an
+/// envelope that comes 6 s into its slot holds the core until 14 s for this wait alone. With
+/// the signature check before it, until about 18 s (see that constant).
 pub const NEW_PAYLOAD_CALL_TIMEOUT: Duration = Duration::from_secs(8);
 
 // The client gives up only after cl-engine's wait for the EL is over. tests/engine_verdict.rs
@@ -847,7 +849,7 @@ impl NewPayloadMetrics {
 ///   one deadline at the start of a call, [`NEW_PAYLOAD_CALL_TIMEOUT`] (8 s) away. It covers the
 ///   connection and cl-engine's answer. The time left goes out as the request's `grpc-timeout`.
 ///   So time spent connecting comes off the header. cl-engine sends a queued call only while
-///   the EL's answer can still come back inside it. Otherwise it answers `TIMEOUT` unsent. No
+///   the EL's wait and a 0.5 s margin fit inside it. Otherwise it answers `TIMEOUT` unsent. No
 ///   answer by the deadline is [`Reason::Timeout`]. The chain core bounds the whole call with
 ///   one wait of its own: [`DEFAULT_ENGINE_TIMEOUT`](crate::core::DEFAULT_ENGINE_TIMEOUT) by
 ///   default, the same 8 s.
@@ -949,7 +951,7 @@ impl NewPayloadClient {
             }),
             timeout_ms: 0,
         });
-        // cl-engine sends the call to the EL only while its answer can still come back in time.
+        // cl-engine sends the call only while the EL's wait and its margin fit in this header.
         request.set_timeout(deadline.saturating_duration_since(tokio::time::Instant::now()));
         let call = client.new_payload(request);
         let response = tokio::select! {

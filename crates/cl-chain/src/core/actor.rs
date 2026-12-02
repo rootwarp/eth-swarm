@@ -272,9 +272,11 @@ pub const DEFAULT_VERIFY_TIMEOUT: Duration = Duration::from_secs(4);
 /// That is the EL's 6 s, cl-engine's 0.5 s margin, and 1.5 s of queue wait. A shorter wait here
 /// would cut off a call that cl-engine sent in time. The core thread waits for it, and no
 /// longer: it is one wait around the whole call, a connection to cl-engine included. The worst
-/// case is a stuck EL. An envelope that comes 6 s into its slot then holds the core until 14 s.
-/// That is 2 s past the next slot's proposal. It is 1 s before that slot's attestations are due
-/// (3 s into it).
+/// case is a stuck EL. With the engine wait only, an envelope that comes 6 s into its slot
+/// holds the core until 14 s, 2 s past the next slot's proposal. The signature check comes
+/// before that wait and can take up to about 4 s ([`DEFAULT_VERIFY_TIMEOUT`]). With it, that
+/// envelope can hold the core until about 18 s. That is past the next slot's attestation
+/// deadline (3 s into it). Late or re-sent envelopes add more.
 pub const DEFAULT_ENGINE_TIMEOUT: Duration = NEW_PAYLOAD_CALL_TIMEOUT;
 
 /// The most slots a block can be ahead of the slot of the wall clock: one slot of clock skew

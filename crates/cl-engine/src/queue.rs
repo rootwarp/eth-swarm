@@ -38,8 +38,10 @@
 //! "go" read before [`GATE_REPLY_TIMEOUT`] has passed since the prompt. Otherwise the job is
 //! answered [`CallError::Timeout`] unsent, and the queue moves on in `seq` order. So the caller
 //! makes the send decision itself, at the last moment. The bound is a refusal rule, not a ceiling
-//! on wall time. A slow scheduler can make the worker wait longer. One silent caller holds the
-//! worker at least 250 ms. N silent callers at the head of the queue cost at least N × 250 ms.
+//! on wall time. A slow scheduler can make the worker wait longer. A caller that is prompted and
+//! stays open and silent holds the worker at least 250 ms. N such callers in a row cost at least
+//! N × 250 ms. Others cost less. A job past its send-by is skipped before the prompt. A caller
+//! whose side is gone ends the wait at once.
 //!
 //! Gaps. A `seq` that will never be called (its request was rejected before reaching the
 //! queue) should be given back with [`Queue::release`]; later jobs then run without waiting.
@@ -66,8 +68,10 @@ pub const QUEUE_DEPTH: usize = 256;
 /// the prompt or later is too late, also one that came just before. Too late, or no word, counts
 /// as "stop": the job is answered unsent. The rule is exact. It is not a ceiling on wall time: a
 /// slow scheduler can make the worker wait longer than 250 ms. The worker runs no other job
-/// meanwhile. So 250 ms is a floor on how long one silent caller holds the worker, not a ceiling.
-/// N silent callers at the head of the queue cost at least N × 250 ms.
+/// meanwhile. So for a caller that is prompted and stays open and silent, 250 ms is a floor on
+/// how long it holds the worker, not a ceiling. N such callers cost at least N × 250 ms. A job
+/// past its send-by is skipped before the prompt. A caller whose side is gone ends the wait at
+/// once.
 pub const GATE_REPLY_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// The worker's side of a gated job ([`Queue::call_gated`]).

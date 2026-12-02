@@ -554,13 +554,14 @@ const FORKCHOICE_UPDATED_PATHS: [&str; 2] = [
 pub const FORKCHOICE_UPDATED_REQUEST_TIMEOUT: Duration = Duration::from_secs(12);
 
 /// What a queued newPayload or forkchoiceUpdated with a caller deadline keeps free after its
-/// whole EL wait. It covers the trip back to the caller. It also covers the caller's clock: the
-/// caller started its wait before this server read the `grpc-timeout`. Public so that cl-chain's
-/// tests can pin it inside its sender's wait.
+/// whole EL wait: the budget for the trip back to the caller and for the caller's clock. The
+/// caller started its wait before this server read the `grpc-timeout`. It is a budget for
+/// transport and scheduling, not a bound on them. Public so that cl-chain's tests can pin it
+/// inside its sender's wait.
 pub const RESPONSE_MARGIN: Duration = Duration::from_millis(500);
 
-// The reply bound of a gated call is well inside the margin. The real wait for the word can be
-// longer on a slow scheduler: the bound is a floor, not a ceiling.
+// The reply bound of a gated call is well inside the margin. For a caller that stays open and
+// silent, the real wait can be longer on a slow scheduler: the bound is a floor, not a ceiling.
 const _: () = assert!(GATE_REPLY_TIMEOUT.as_millis() * 2 <= RESPONSE_MARGIN.as_millis());
 
 /// The last moment a newPayload or forkchoiceUpdated may be sent for a caller that waits until
@@ -589,8 +590,8 @@ pub struct Limits {
     /// take up to twice its own timeout: the queue wait, then the EL's response (see
     /// [`crate::queue`]). So a request cut off here may still reach the EL. The caller must
     /// treat it as possibly applied. A newPayload or forkchoiceUpdated with a caller
-    /// `grpc-timeout` is the exception. It is sent only while its answer can still reach that
-    /// caller ([`RESPONSE_MARGIN`]).
+    /// `grpc-timeout` is the exception. It is sent only while its EL wait and
+    /// [`RESPONSE_MARGIN`] fit inside that caller's wait.
     pub request_timeout: Duration,
     /// [`Limits::request_timeout`] for forkchoiceUpdated alone
     /// ([`FORKCHOICE_UPDATED_REQUEST_TIMEOUT`]). A caller's deadline is the shorter of its
