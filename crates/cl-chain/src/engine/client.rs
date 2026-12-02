@@ -11,31 +11,44 @@
 //! - **`seq`.** Every call takes the next value of the process's one [`EngineSeq`], which
 //!   cl-engine's queue orders calls by. It never resets in the process, a reconnect included,
 //!   and a retry takes a new one.
-//! - **The wait.** The request asks for no raised wait (`timeout_ms` 0), so cl-engine gives the
-//!   EL the spec's 8 s ([`FORKCHOICE_UPDATED_TIMEOUT`]) and answers by its end: with the EL's
-//!   status, or `EngineError` `TIMEOUT`. The sender waits longer for that answer,
-//!   [`FCU_CALL_TIMEOUT`] (10 s), and sends that wait as the request's `grpc-timeout`: cl-engine
-//!   sends a call held in its queue to the EL only while the EL's answer can still come back
-//!   inside it, else answers `TIMEOUT` unsent (retried below; nothing reached the EL). So an
-//!   answer the EL gives, an `INVALID` included, reaches the caller and is not lost and retried.
-//!   Only a call still running at 10 s (a stuck cl-engine) is lost.
+//! - **The wait.** The request asks for no raised wait (`timeout_ms` 0). So cl-engine gives the
+//!   EL the spec's 8 s ([`FORKCHOICE_UPDATED_TIMEOUT`]) and answers by its end. It answers with
+//!   the EL's status, or `EngineError` `TIMEOUT`. The sender waits longer for that answer:
+//!   [`FCU_CALL_TIMEOUT`] (10 s). It sends that wait as the request's `grpc-timeout`. cl-engine
+//!   sends a queued call to the EL only while the EL's answer can still come back inside it.
+//!   Otherwise it answers `TIMEOUT` unsent (retried below; nothing reached the EL).
+//!   So an answer the EL gives, an `INVALID` included, reaches the caller and is not lost and
+//!   retried. Only a call still running at 10 s (a stuck cl-engine) is lost.
+//! - **The gate.** Each call is a `ForkchoiceUpdatedGated` stream. cl-engine queues it as it
+//!   queues a `ForkchoiceUpdated`. Right before the send to the EL, cl-engine prompts: "ready".
+//!   The task answers under the slot's lock, the lock that [`ForkchoiceSink::halt`] takes. It
+//!   says "go" unless halted, else "stop". A call is *cleared* once its "go" is on its way. A
+//!   cleared call is on the wire to the EL, and may still be answered. A call that is not
+//!   cleared never reaches the EL.
 //! - **Retries.** A failure on the way to the EL is retried with the latest arguments (the
-//!   failed ones, unless newer ones came), after a backoff that doubles from [`BACKOFF_MIN`] to
-//!   [`BACKOFF_MAX`] and resets after an answer. Those failures are: no connection to
-//!   cl-engine's socket within [`CALL_TIMEOUT`], or a server that is not the expected user; the
-//!   call fails in transport (`UNAVAILABLE`, `CANCELLED`, `UNKNOWN`, `DEADLINE_EXCEEDED`, or no
-//!   answer within [`FCU_CALL_TIMEOUT`]), after which the connection is opened again; or
-//!   cl-engine answers that the EL is unreachable or timed out. Any other gRPC status (a
-//!   contract violation) is not retried: the same arguments would be refused again.
+//!   failed ones, unless newer ones came). The retry comes after a backoff that doubles from
+//!   [`BACKOFF_MIN`] to [`BACKOFF_MAX`] and resets after an answer. Those failures are:
+//!   - No connection to cl-engine's socket within [`CALL_TIMEOUT`], or a server that is not the
+//!     expected user.
+//!   - A call lost in transport: `UNAVAILABLE`, `CANCELLED`, `UNKNOWN`, `DEADLINE_EXCEEDED`, a
+//!     stream that ends unanswered, or no answer within [`FCU_CALL_TIMEOUT`]. The
+//!     connection is opened again after it. Before the "go", nothing reached the EL. After it,
+//!     the EL may have applied the call.
+//!   - cl-engine's answer that the EL is unreachable or timed out.
+//!
+//!   Any other gRPC status is a contract violation, and so is a stream that breaks the framing
+//!   rules. Neither is retried: the same arguments would be refused again.
 //! - **Answers.** The response, `PayloadStatus` included, goes to the caller as it is
 //!   ([`FcuSender::outcomes`], and once each through [`ForkchoiceSink::take_outcome`]), an
 //!   `EngineError` other than the retried ones too. This module reads no verdict from it. It
 //!   reads the status only to keep an unread `INVALID` or `INVALID_BLOCK_HASH` (with no
 //!   `EngineError`) for `take_outcome`: a later answer does not replace it.
-//! - **Halt** ([`ForkchoiceSink::halt`]). The arguments not taken yet go, a lost call is not put
-//!   back, no later call is sent, and the task ends. The halt is not atomic with a send: a call
-//!   already on its way, or taken just before the halt, can still go out and be answered. The
-//!   chain core halts it when the EL contradicts itself.
+//! - **Halt** ([`ForkchoiceSink::halt`]). The arguments not taken yet go, and a lost call is not
+//!   put back. No call is cleared after the halt, so none reaches the EL after it. The halt and
+//!   the "go" each take the slot's lock, so they are atomic. A call cleared before the halt can
+//!   still be answered, and its answer is an outcome. Once halted, the answer to a call that was
+//!   not cleared is not an outcome. The task then ends. The chain core halts the sender when the
+//!   EL contradicts itself.
 //! - **Metrics.** `chain_fcu_sent_total` (calls sent), `chain_fcu_coalesced_total`, and
 //!   `chain_fcu_errors_total{kind}` ([`FcuErrorKind`]).
 
@@ -45,7 +58,12 @@ use consensus_types::gloas::{ExecutionPayload, ExecutionPayloadBid, ExecutionPay
 use consensus_types::EthSpec;
 use engine_api::new_payload_v5_params;
 use ethswarm_proto::engine as pb;
+use ipc::frame::{Frame, FrameGuard, InFrame, OutFrame};
+use ipc::hello::Generation;
+use ipc::{ContractError, Link};
 use pb::engine_service_client::EngineServiceClient;
+use pb::forkchoice_updated_gated_request_body::Step as Word;
+use pb::forkchoice_updated_gated_response_body::Step as Prompt;
 use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::family::Family;
 use prometheus_client::registry::Registry;
@@ -55,10 +73,11 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
-use tokio::sync::{watch, Notify};
+use tokio::sync::{mpsc, watch, Notify};
 use tokio::task::JoinHandle;
+use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::Channel;
-use tonic::Code;
+use tonic::{Code, Status};
 
 /// The first pause before a retry.
 pub const BACKOFF_MIN: Duration = Duration::from_secs(1);
@@ -81,16 +100,16 @@ pub const CALL_TIMEOUT: Duration = Duration::from_secs(6);
 pub const FORKCHOICE_UPDATED_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// How long [`FcuSender`] waits for cl-engine's answer to one forkchoiceUpdated call, from the
-/// send, before the call counts as lost in transport. It is sent as the request's
-/// `grpc-timeout`, and is longer than cl-engine's wait for the EL
-/// ([`FORKCHOICE_UPDATED_TIMEOUT`]): cl-engine sends a queued call only while that wait (and a
-/// margin for the trip back) still ends inside this one, else it answers `TIMEOUT` unsent. So
-/// cl-engine answers first: the EL's status, an `INVALID` included, or its own `TIMEOUT`. Only a
-/// call still running at 10 s, held by a stuck cl-engine, is lost here: retried with the latest
-/// arguments, and the EL may still have applied it. With this header, tonic ends the call 10 s
-/// after cl-engine reads it. A call sent to the EL ends by about 9.5 s, unless cl-engine is
-/// stuck. cl-engine's 12 s forkchoiceUpdated request deadline bounds only callers that send no
-/// header.
+/// send. After that the call counts as lost in transport. It is sent as the request's
+/// `grpc-timeout`. It is longer than cl-engine's wait for the EL ([`FORKCHOICE_UPDATED_TIMEOUT`]).
+/// cl-engine sends a queued call only while that wait, and a margin for the trip back, still
+/// end inside this one. Otherwise it answers `TIMEOUT` unsent. So cl-engine answers first: the
+/// EL's status, an `INVALID` included, or its own `TIMEOUT`. Only a call still running at 10 s
+/// is lost here, held by a stuck cl-engine. It is retried with the latest arguments, and the EL
+/// may still have applied it. With this header, tonic ends the call 10 s after cl-engine reads
+/// it. A call sent to the EL ends by about 9.5 s, unless cl-engine is stuck. cl-engine's caller
+/// deadline is the shorter of the caller's wait and its 12 s forkchoiceUpdated request deadline.
+/// Here that is this 10 s wait.
 pub const FCU_CALL_TIMEOUT: Duration = Duration::from_secs(10);
 
 // cl-engine's wait for the EL on forkchoiceUpdated ends before the sender's: its answer, the
@@ -220,13 +239,21 @@ pub struct FcuOutcome {
 }
 
 /// The one-value slot between [`FcuSender::send`] and the task. Once halted, it is empty for
-/// good; `halted` changes only under the lock of `latest`.
+/// good. `halted` changes only under the lock of `latest`. The task answers cl-engine's prompt
+/// under the same lock ([`Slot::clear`]).
 #[derive(Default)]
 struct Slot {
     latest: Mutex<Option<ForkchoiceArgs>>,
     ready: Notify,
     halted: AtomicBool,
+    /// Runs once, right before the next lock is taken.
+    #[cfg(test)]
+    before_lock: Mutex<Option<BeforeLock>>,
 }
+
+/// A step a test runs right before [`Slot::lock`] takes the lock.
+#[cfg(test)]
+type BeforeLock = Box<dyn FnOnce(&Slot) + Send>;
 
 impl Slot {
     /// Puts `args` in the slot: true if they replaced arguments not taken yet.
@@ -279,7 +306,36 @@ impl Slot {
         self.halted.load(Ordering::SeqCst)
     }
 
+    /// Answers cl-engine's prompt for a call, under the lock [`Slot::halt`] takes. The word is
+    /// "go" unless halted. `reply` puts the word on its way, and says whether it could. True only
+    /// if a "go" is on its way: the call is cleared then. A halt after this cannot take it back.
+    fn clear(&self, reply: impl FnOnce(bool) -> bool) -> bool {
+        let _latest = self.lock();
+        let go = !self.halted();
+        reply(go) && go
+    }
+
+    /// Runs `publish` for a call's answer, under the lock [`Slot::halt`] takes. Once halted, the
+    /// answer to a call that was not cleared is dropped: that call never reached the EL.
+    fn publish(&self, cleared: bool, publish: impl FnOnce()) {
+        let _latest = self.lock();
+        if cleared || !self.halted() {
+            publish();
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, Option<ForkchoiceArgs>> {
+        #[cfg(test)]
+        {
+            let hook = self
+                .before_lock
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            if let Some(hook) = hook {
+                hook(self);
+            }
+        }
         self.latest.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -330,14 +386,37 @@ fn is_invalid(response: &pb::ForkchoiceUpdatedResponse) -> bool {
 enum Failed {
     /// Lost on the way to the EL: retried after the backoff.
     Lost,
-    /// Refused by cl-engine: not retried.
+    /// Refused by cl-engine, or stopped by the halt: not retried.
     Refused,
+}
+
+/// How a gated call's stream ended without cl-engine's answer.
+enum Broken {
+    /// A gRPC status: the transport's, or cl-engine's refusal.
+    Status(Status),
+    /// The stream ended without an answer.
+    Closed,
+    /// A frame broke the framing rules.
+    Contract(ContractError),
+    /// The task said "stop", or could not put its word on its way.
+    Stopped,
+}
+
+/// The frames the task sends on a gated call: the hello, the request, and the word.
+const OWN_FRAMES: usize = 3;
+
+/// One frame of a gated call with `step`.
+fn gated(step: Word) -> pb::ForkchoiceUpdatedGatedRequest {
+    pb::ForkchoiceUpdatedGatedRequest::body(pb::ForkchoiceUpdatedGatedRequestBody {
+        step: Some(step),
+    })
 }
 
 /// The sending task.
 struct Task {
     socket: PathBuf,
     expected_uid: u32,
+    link: Link,
     seq: EngineSeq,
     slot: Arc<Slot>,
     metrics: FcuMetrics,
@@ -350,11 +429,14 @@ impl Task {
     async fn run(mut self) {
         let mut backoff = BACKOFF_MIN;
         while let Some(args) = self.slot.take().await {
-            match self.call(args).await {
+            let mut cleared = false;
+            match self.call(args, &mut cleared).await {
                 Ok(outcome) => {
                     backoff = BACKOFF_MIN;
-                    lock_unread(&self.unread).put(outcome.clone());
-                    self.outcomes.send_replace(Some(outcome));
+                    self.slot.publish(cleared, || {
+                        lock_unread(&self.unread).put(outcome.clone());
+                        self.outcomes.send_replace(Some(outcome));
+                    });
                 }
                 Err(Failed::Refused) => backoff = BACKOFF_MIN,
                 Err(Failed::Lost) => {
@@ -367,8 +449,12 @@ impl Task {
     }
 
     /// One call with `args` and the next `seq`, on the open connection or a new one. A
-    /// connection whose call was lost is dropped.
-    async fn call(&mut self, args: ForkchoiceArgs) -> Result<FcuOutcome, Failed> {
+    /// connection whose call was lost is dropped. Sets `cleared` once the call is cleared.
+    async fn call(
+        &mut self,
+        args: ForkchoiceArgs,
+        cleared: &mut bool,
+    ) -> Result<FcuOutcome, Failed> {
         let mut client = match self.client.take() {
             Some(client) => client,
             None => {
@@ -391,23 +477,37 @@ impl Task {
                 }
             }
         };
-        // Halted while it connected: the call does not go out. A halt after this check does not
-        // stop it.
+        // Halted while it connected: the call does not go out. A later halt stops it at
+        // cl-engine's prompt ([`Slot::clear`]).
         if self.slot.halted() {
             return Err(Failed::Refused);
         }
         let seq = self.seq.next();
         self.metrics.sent.inc();
-        let mut request = tonic::Request::new(args.request(seq));
-        // cl-engine sends the call to the EL only while its answer can still come back in time.
-        request.set_timeout(FCU_CALL_TIMEOUT);
-        let call = client.forkchoice_updated(request);
+        let call = self.gated_call(&mut client, args.request(seq), cleared);
         let response = match tokio::time::timeout(FCU_CALL_TIMEOUT, call).await {
-            Ok(Ok(response)) => response.into_inner(),
-            Ok(Err(status)) => {
+            Ok(Ok(response)) => response,
+            Ok(Err(Broken::Stopped)) if self.slot.halted() => {
+                tracing::info!(seq, "forkchoiceUpdated: stopped by the halt, not sent");
+                return Err(Failed::Refused);
+            }
+            Ok(Err(broken)) => {
                 self.metrics.error(FcuErrorKind::Rpc);
-                let lost = lost_in_transport(status.code());
-                tracing::warn!(seq, code = ?status.code(), retry = lost, "forkchoiceUpdated failed");
+                let (lost, code) = match &broken {
+                    Broken::Status(status) => (lost_in_transport(status.code()), status.code()),
+                    Broken::Closed | Broken::Stopped => (true, Code::Unavailable),
+                    Broken::Contract(err) => {
+                        self.link.record(err);
+                        (false, Code::FailedPrecondition)
+                    }
+                };
+                tracing::warn!(
+                    seq,
+                    ?code,
+                    retry = lost,
+                    sent = *cleared,
+                    "forkchoiceUpdated failed"
+                );
                 if lost {
                     return Err(Failed::Lost);
                 }
@@ -416,7 +516,11 @@ impl Task {
             }
             Err(_) => {
                 self.metrics.error(FcuErrorKind::Rpc);
-                tracing::warn!(seq, "forkchoiceUpdated: no answer from cl-engine in time");
+                tracing::warn!(
+                    seq,
+                    sent = *cleared,
+                    "forkchoiceUpdated: no answer from cl-engine in time"
+                );
                 return Err(Failed::Lost);
             }
         };
@@ -444,6 +548,73 @@ impl Task {
             response,
         })
     }
+
+    /// One `ForkchoiceUpdatedGated` call: the hello and `request` at once, then the word on
+    /// cl-engine's prompt ([`Slot::clear`]), then cl-engine's answer. Sets `cleared` once the
+    /// "go" is on its way. Each side sends one hello, first.
+    async fn gated_call(
+        &self,
+        client: &mut EngineServiceClient<Channel>,
+        request: pb::ForkchoiceUpdatedRequest,
+        cleared: &mut bool,
+    ) -> Result<pb::ForkchoiceUpdatedResponse, Broken> {
+        let (words, frames) = mpsc::channel(OWN_FRAMES);
+        let hello = pb::ForkchoiceUpdatedGatedRequest::hello(self.link.local());
+        for frame in [hello, gated(Word::Request(request))] {
+            words.try_send(frame).map_err(|_| Broken::Closed)?;
+        }
+        let mut call = tonic::Request::new(ReceiverStream::new(frames));
+        // cl-engine sends the call to the EL only while its answer can still come back in time.
+        call.set_timeout(FCU_CALL_TIMEOUT);
+        let mut replies = client
+            .forkchoice_updated_gated(call)
+            .await
+            .map_err(Broken::Status)?
+            .into_inner();
+        let mut guard = FrameGuard::new();
+        loop {
+            let Some(reply) = replies.message().await.map_err(Broken::Status)? else {
+                return Err(Broken::Closed);
+            };
+            let step = match guard.admit(reply.into_frame()) {
+                Ok(Frame::Hello(hello)) => {
+                    self.link
+                        .negotiate(&hello)
+                        .and_then(|_| Generation::from_hello(&hello))
+                        .map_err(Broken::Contract)?;
+                    continue;
+                }
+                Ok(Frame::Body(body)) => body.step,
+                Err(err) => return Err(Broken::Contract(err)),
+            };
+            match step {
+                Some(Prompt::Ready(_)) if !*cleared => {
+                    let word = |go| {
+                        gated(if go {
+                            Word::Go(pb::GatedSendGo {})
+                        } else {
+                            Word::Stop(pb::GatedSendStop {})
+                        })
+                    };
+                    *cleared = self.slot.clear(|go| words.try_send(word(go)).is_ok());
+                    if !*cleared {
+                        return Err(Broken::Stopped);
+                    }
+                }
+                Some(Prompt::Response(response)) => return Ok(response),
+                Some(Prompt::Ready(_)) => {
+                    return Err(Broken::Contract(ContractError::violation(
+                        "cl-engine prompted a cleared forkchoiceUpdated again",
+                    )));
+                }
+                None => {
+                    return Err(Broken::Contract(ContractError::violation(
+                        "a gated forkchoiceUpdated body has no step",
+                    )));
+                }
+            }
+        }
+    }
 }
 
 /// The `ForkchoiceUpdated` sender (see the module docs). Dropping it stops its task.
@@ -457,12 +628,13 @@ pub struct FcuSender {
 
 impl FcuSender {
     /// Starts the task that sends to cl-engine's socket at `socket`, served by `expected_uid`,
-    /// with `seq` from `seq`. It connects at the first send. Must be called within a Tokio
-    /// runtime.
+    /// with `seq` from `seq`. Each call's stream opens with `link`'s hello. It connects at the
+    /// first send. Must be called within a Tokio runtime.
     #[must_use]
     pub fn spawn(
         socket: impl Into<PathBuf>,
         expected_uid: u32,
+        link: Link,
         seq: EngineSeq,
         metrics: FcuMetrics,
     ) -> Self {
@@ -472,6 +644,7 @@ impl FcuSender {
         let task = Task {
             socket: socket.into(),
             expected_uid,
+            link,
             seq,
             slot: Arc::clone(&slot),
             metrics: metrics.clone(),
@@ -860,4 +1033,56 @@ fn lost_in_transport(code: Code) -> bool {
         code,
         Code::Unavailable | Code::Cancelled | Code::Unknown | Code::DeadlineExceeded
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The word [`Slot::clear`] put on its way, and whether the call was cleared.
+    fn prompt(slot: &Slot) -> (Option<bool>, bool) {
+        let mut said = None;
+        let cleared = slot.clear(|go| {
+            said = Some(go);
+            true
+        });
+        (said, cleared)
+    }
+
+    /// A prompt before the halt is answered "go", and the call is cleared.
+    #[test]
+    fn a_prompt_before_the_halt_is_answered_go() {
+        let slot = Slot::default();
+        assert_eq!(prompt(&slot), (Some(true), true));
+    }
+
+    /// A halt that lands right before the prompt takes the lock: the word is "stop", and the
+    /// call is not cleared. The halt is seen inside the same lock as the word.
+    #[test]
+    fn a_halt_just_before_the_prompt_takes_the_lock_is_answered_stop() {
+        let slot = Slot::default();
+        *slot.before_lock.lock().unwrap() = Some(Box::new(|slot: &Slot| slot.halt()));
+        assert_eq!(prompt(&slot), (Some(false), false), "go after the halt");
+        assert!(slot.halted());
+    }
+
+    /// A "go" that could not be put on its way does not clear the call.
+    #[test]
+    fn a_word_that_did_not_go_out_does_not_clear_the_call() {
+        let slot = Slot::default();
+        assert!(!slot.clear(|_| false));
+    }
+
+    /// Once halted, the answer to a call that was not cleared is dropped. The answer to a
+    /// cleared call is still published.
+    #[test]
+    fn once_halted_only_a_cleared_calls_answer_is_published() {
+        let slot = Slot::default();
+        let mut published = Vec::new();
+        slot.publish(false, || published.push("before the halt"));
+        slot.halt();
+        slot.publish(false, || published.push("not cleared"));
+        slot.publish(true, || published.push("cleared"));
+        assert_eq!(published, ["before the halt", "cleared"]);
+    }
 }

@@ -5,7 +5,7 @@ mod common;
 
 use cl_engine::capabilities::{FORKCHOICE_UPDATED_V4, NEW_PAYLOAD_V5};
 use cl_engine::client::{Config, EngineEndpoint};
-use cl_engine::queue::Queue;
+use cl_engine::queue::{Queue, GATE_REPLY_TIMEOUT};
 use cl_engine::server::{serve, EngineServer, Limits};
 use common::{required_methods, test_secret, MockEl};
 use ethswarm_proto::engine as pb;
@@ -13,6 +13,10 @@ use ethswarm_proto::engine::engine_service_client::EngineServiceClient;
 use http::uri::PathAndQuery;
 use hyper_util::rt::TokioIo;
 use ipc::acl::{AclTables, MethodAcl};
+use ipc::frame::OutFrame;
+use pb::forkchoice_updated_gated_request_body::Step as GatedStep;
+use pb::forkchoice_updated_gated_response::Frame as GatedFrame;
+use pb::forkchoice_updated_gated_response_body::Step as GatedReply;
 use prost::Message as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -1629,4 +1633,217 @@ async fn a_forkchoice_updated_is_sent_only_if_its_caller_waits_past_8_5_s() {
     );
     assert_eq!(at, started);
     assert_eq!(sent(&running.mock), [FORKCHOICE_UPDATED_V4]);
+}
+
+const FORKCHOICE_GATED: &str = "/ethswarm.engine.v1.EngineService/ForkchoiceUpdatedGated";
+
+/// The caller's side of a `ForkchoiceUpdatedGated` stream, past cl-engine's hello.
+struct GatedCall {
+    words: tokio::sync::mpsc::Sender<pb::ForkchoiceUpdatedGatedRequest>,
+    replies: tonic::Streaming<pb::ForkchoiceUpdatedGatedResponse>,
+}
+
+/// A gated forkchoiceUpdated for `seq` on its own connection to `path`, with `wait` as its
+/// `grpc-timeout` when given. Its hello and request go out at once, as cl-chain sends them.
+async fn gated_forkchoice_updated(path: &Path, seq: u64, wait: Option<Duration>) -> GatedCall {
+    let mut client = EngineServiceClient::new(channel(path).await);
+    let (words, rx) = tokio::sync::mpsc::channel(4);
+    let hello = ipc::testkit::fixture::v1_link().local();
+    words
+        .try_send(pb::ForkchoiceUpdatedGatedRequest::hello(hello))
+        .unwrap();
+    words
+        .try_send(gated_word(GatedStep::Request(forkchoice_updated(seq))))
+        .unwrap();
+    let mut request = tonic::Request::new(tokio_stream::wrappers::ReceiverStream::new(rx));
+    if let Some(wait) = wait {
+        request.set_timeout(wait);
+    }
+    let mut replies = client
+        .forkchoice_updated_gated(request)
+        .await
+        .expect("cl-engine takes the gated call")
+        .into_inner();
+    let first = replies
+        .message()
+        .await
+        .unwrap()
+        .and_then(|frame| frame.frame);
+    assert!(matches!(first, Some(GatedFrame::Hello(_))), "{first:?}");
+    GatedCall { words, replies }
+}
+
+fn gated_word(step: GatedStep) -> pb::ForkchoiceUpdatedGatedRequest {
+    pb::ForkchoiceUpdatedGatedRequest::body(pb::ForkchoiceUpdatedGatedRequestBody {
+        step: Some(step),
+    })
+}
+
+impl GatedCall {
+    /// The next step cl-engine sends.
+    async fn next(&mut self) -> GatedReply {
+        let frame = self
+            .replies
+            .message()
+            .await
+            .unwrap()
+            .map(|frame| frame.frame);
+        match frame {
+            Some(Some(GatedFrame::Body(body))) => body.step.expect("a step"),
+            other => panic!("not a body: {other:?}"),
+        }
+    }
+
+    /// Waits for cl-engine's prompt. The worker is about to send the call then.
+    async fn ready(&mut self) {
+        let step = self.next().await;
+        assert!(matches!(step, GatedReply::Ready(_)), "{step:?}");
+    }
+
+    async fn say(&self, step: GatedStep) {
+        self.words.send(gated_word(step)).await.unwrap();
+    }
+
+    /// cl-engine's answer to the call.
+    async fn answer(&mut self) -> pb::ForkchoiceUpdatedResponse {
+        match self.next().await {
+            GatedReply::Response(reply) => reply,
+            other => panic!("not an answer: {other:?}"),
+        }
+    }
+}
+
+/// An answer for a call that never reached the EL: `TIMEOUT`, with no status.
+fn assert_unsent(reply: &pb::ForkchoiceUpdatedResponse) {
+    assert!(reply.status.is_none(), "{reply:?}");
+    assert_eq!(
+        reply.error.as_ref().map(|error| error.kind),
+        Some(pb::EngineErrorKind::Timeout as i32),
+        "{reply:?}"
+    );
+}
+
+/// The unary forkchoiceUpdated for `seq` goes out and is answered. It is then the only call the
+/// EL has seen: the gated call ahead of it never reached the EL.
+async fn only_the_next_call_reaches_the_el(running: &Running, seq: u64) {
+    let next = queued_forkchoice_updated(&running.path, seq, None).await;
+    let (answer, _) = finished(next, "the call after the gated one was not answered").await;
+    let reply = answer.expect("the call after the gated one is answered");
+    assert!(reply.error.is_none(), "{:?}", reply.error);
+    assert_eq!(
+        sent(&running.mock),
+        [FORKCHOICE_UPDATED_V4],
+        "the gated call reached the EL"
+    );
+}
+
+/// A gated forkchoiceUpdated goes to the EL only on its caller's "go". cl-engine prompts with
+/// "ready" first, and nothing has reached the EL by then. The EL's answer comes back on the
+/// stream.
+#[tokio::test(start_paused = true)]
+async fn a_gated_forkchoice_updated_is_sent_only_on_go() {
+    let _frozen = freeze();
+    let running = start(acl(me(), &[FORKCHOICE_GATED]), Limits::default()).await;
+    running.mock.push_result(forkchoice_valid());
+
+    let mut call = gated_forkchoice_updated(&running.path, 1, None).await;
+    call.ready().await;
+    assert!(sent(&running.mock).is_empty(), "sent before the go");
+    call.say(GatedStep::Go(pb::GatedSendGo {})).await;
+    let reply = call.answer().await;
+
+    assert!(reply.error.is_none(), "{:?}", reply.error);
+    assert_eq!(
+        reply.status.map(|status| status.status),
+        Some(pb::PayloadStatusKind::Valid as i32)
+    );
+    assert_eq!(sent(&running.mock), [FORKCHOICE_UPDATED_V4]);
+}
+
+/// A gated forkchoiceUpdated whose caller says "stop" is answered `TIMEOUT` and never sent. The
+/// queue then moves on in `seq` order.
+#[tokio::test(start_paused = true)]
+async fn a_gated_forkchoice_updated_told_to_stop_is_answered_unsent() {
+    let _frozen = freeze();
+    let running = start(
+        acl(me(), &[FORKCHOICE, FORKCHOICE_GATED]),
+        Limits::default(),
+    )
+    .await;
+    running.mock.push_result(forkchoice_valid());
+
+    let mut call = gated_forkchoice_updated(&running.path, 1, None).await;
+    call.ready().await;
+    call.say(GatedStep::Stop(pb::GatedSendStop {})).await;
+    assert_unsent(&call.answer().await);
+    assert!(sent(&running.mock).is_empty(), "sent on a stop");
+
+    only_the_next_call_reaches_the_el(&running, 2).await;
+}
+
+/// A gated forkchoiceUpdated whose caller drops the stream at the prompt is never sent. Nobody
+/// reads its `TIMEOUT` answer, and the queue moves on in `seq` order at once.
+#[tokio::test(start_paused = true)]
+async fn a_gated_forkchoice_updated_whose_stream_drops_is_answered_unsent() {
+    let _frozen = freeze();
+    let running = start(
+        acl(me(), &[FORKCHOICE, FORKCHOICE_GATED]),
+        Limits::default(),
+    )
+    .await;
+    running.mock.push_result(forkchoice_valid());
+
+    let mut call = gated_forkchoice_updated(&running.path, 1, None).await;
+    call.ready().await;
+    drop(call);
+
+    // The clock stands still, so the next call is not waiting out the reply bound.
+    only_the_next_call_reaches_the_el(&running, 2).await;
+}
+
+/// A gated forkchoiceUpdated whose caller says nothing for [`GATE_REPLY_TIMEOUT`] is answered
+/// `TIMEOUT` and never sent. A "go" after that sends nothing. The queue moves on in `seq` order.
+#[tokio::test(start_paused = true)]
+async fn a_gated_forkchoice_updated_without_a_word_in_time_is_answered_unsent() {
+    let _frozen = freeze();
+    let running = start(
+        acl(me(), &[FORKCHOICE, FORKCHOICE_GATED]),
+        Limits::default(),
+    )
+    .await;
+    running.mock.push_result(forkchoice_valid());
+
+    let mut call = gated_forkchoice_updated(&running.path, 1, None).await;
+    call.ready().await;
+    tokio::time::advance(GATE_REPLY_TIMEOUT).await;
+    assert_unsent(&call.answer().await);
+    let _ = call
+        .words
+        .send(gated_word(GatedStep::Go(pb::GatedSendGo {})))
+        .await;
+    assert!(
+        sent(&running.mock).is_empty(),
+        "sent without a word in time"
+    );
+
+    only_the_next_call_reaches_the_el(&running, 2).await;
+}
+
+/// A gated forkchoiceUpdated has the same send-by as the unary call. A caller that waits less
+/// than the 8 s EL wait is answered `TIMEOUT` at once. It is never prompted, and never sent.
+#[tokio::test(start_paused = true)]
+async fn a_gated_forkchoice_updated_whose_caller_waits_less_than_the_el_wait_is_never_prompted() {
+    let _frozen = freeze();
+    let running = start(
+        acl(me(), &[FORKCHOICE, FORKCHOICE_GATED]),
+        Limits::default(),
+    )
+    .await;
+    running.mock.push_result(forkchoice_valid());
+
+    let wait = Some(Duration::from_millis(8400));
+    let mut call = gated_forkchoice_updated(&running.path, 1, wait).await;
+    assert_unsent(&call.answer().await);
+
+    only_the_next_call_reaches_the_el(&running, 2).await;
 }

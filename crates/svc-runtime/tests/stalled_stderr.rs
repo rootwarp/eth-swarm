@@ -108,6 +108,14 @@ impl EngineService for ChattyEngine {
         record_entry();
         panic!("{PANIC}");
     }
+    type ForkchoiceUpdatedGatedStream =
+        tokio_stream::Empty<Result<pb::ForkchoiceUpdatedGatedResponse, Status>>;
+    async fn forkchoice_updated_gated(
+        &self,
+        _: Request<tonic::Streaming<pb::ForkchoiceUpdatedGatedRequest>>,
+    ) -> Result<Response<Self::ForkchoiceUpdatedGatedStream>, Status> {
+        Err(Status::unimplemented("test"))
+    }
     /// Panics inside the fmt layer, while it holds the entered span's extensions: the panic
     /// hook must not go back through the subscriber, and the panic must not poison the span.
     async fn get_payload(

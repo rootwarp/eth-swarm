@@ -116,7 +116,7 @@ fork-choice = { path = "../fork-choice", features = ["testing"] }
 # The reference-API fixture server (testkit::collector::testing::FixtureServer), and the
 # scriptable mock EL behind an in-process cl-engine (tests/envelope_import.rs).
 testkit = { path = "../testkit", features = ["test-support", "mock-el"] }
-cl-engine = { path = "../cl-engine" }
+cl-engine = { path = "../cl-engine", features = ["test-support"] }
 tokio-stream = { version = "0.1", features = ["net"] }
 # verify::pubkey_feed tests and tests/builders.rs build Gloas states with builders; the versions
 # consensus-types links.

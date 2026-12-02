@@ -66,5 +66,7 @@ ipc::stub_service!(EngineStub => EngineService {
     server_stream: [
     ],
     bidi: [
+        forkchoice_updated_gated(pb::ForkchoiceUpdatedGatedRequest) -> pb::ForkchoiceUpdatedGatedResponse
+            as ForkchoiceUpdatedGatedStream,
     ],
 });

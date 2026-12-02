@@ -86,8 +86,9 @@ pub trait ForkchoiceSink: Send {
     /// An answered call, each once: an `INVALID` or `INVALID_BLOCK_HASH` answer not taken yet
     /// first (a later answer does not replace it), else the latest if it was not taken yet.
     fn take_outcome(&self) -> Option<FcuOutcome>;
-    /// Stops for good: arguments not sent yet are dropped, a lost call is not tried again, and
-    /// no later call is sent. A call already on its way can still be answered.
+    /// Stops for good: arguments not sent yet are dropped, and a lost call is not tried again.
+    /// No call reaches the EL after the halt. A call already on the wire to the EL can still be
+    /// answered.
     fn halt(&self);
 }
 

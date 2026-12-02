@@ -57,9 +57,10 @@ pub type Envelope = SignedExecutionPayloadEnvelope<Minimal>;
 const KEY: [u8; 32] = [0x5a; 32];
 const NEW_PAYLOAD: &str = "engine_newPayloadV5";
 const FORKCHOICE_UPDATED: &str = "engine_forkchoiceUpdatedV4";
-const ENGINE_PATHS: [&str; 2] = [
+const ENGINE_PATHS: [&str; 3] = [
     "/ethswarm.engine.v1.EngineService/NewPayload",
     "/ethswarm.engine.v1.EngineService/ForkchoiceUpdated",
+    "/ethswarm.engine.v1.EngineService/ForkchoiceUpdatedGated",
 ];
 /// The engine wait of the core in these tests: the mock EL answers at once unless a script
 /// makes it wait.
@@ -168,6 +169,7 @@ impl El {
         FcuSender::spawn(
             &self.socket,
             ipc::testkit::own_cred().uid(),
+            ipc::testkit::fixture::v1_link(),
             self.seq.clone(),
             FcuMetrics::default(),
         )

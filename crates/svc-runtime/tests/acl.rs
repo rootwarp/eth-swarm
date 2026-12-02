@@ -11,6 +11,7 @@ use ethswarm_proto::common::ErrorCode;
 use ethswarm_proto::engine as pb;
 use ethswarm_proto::engine::engine_service_client::EngineServiceClient;
 use ipc::acl::AclError;
+use ipc::frame::OutFrame;
 use ipc::ContractError;
 use svc_runtime::config::ConfigError;
 use tonic::transport::Channel;
@@ -53,7 +54,21 @@ async fn engine_codes(channel: Channel) -> Vec<Code> {
                 .await
                 .map(drop),
         ),
+        code(forkchoice_updated_gated(&mut c).await),
     ]
+}
+
+/// `ForkchoiceUpdatedGated` with our hello and nothing more: how the stream ends.
+async fn forkchoice_updated_gated(
+    c: &mut EngineServiceClient<Channel>,
+) -> Result<(), tonic::Status> {
+    let hello = pb::ForkchoiceUpdatedGatedRequest::hello(ipc::testkit::fixture::v1_link().local());
+    let mut replies = c
+        .forkchoice_updated_gated(tokio_stream::iter([hello]))
+        .await?
+        .into_inner();
+    while replies.message().await?.is_some() {}
+    Ok(())
 }
 
 fn engine_routes() -> svc_runtime::Services {
@@ -79,7 +94,7 @@ async fn acl_per_method() {
     .unwrap();
     let mut svc = start(config, engine_routes()).await;
     let channel = ipc::uds::connect(&svc.socket, me()).await.unwrap();
-    assert_eq!(engine_codes(channel).await, vec![STUB; 5]);
+    assert_eq!(engine_codes(channel).await, vec![STUB; 6]);
     svc.terminate();
     svc.task.await.unwrap().unwrap();
 
@@ -98,7 +113,7 @@ async fn acl_per_method() {
     let channel = ipc::uds::connect(&svc.socket, me()).await.unwrap();
     assert_eq!(
         engine_codes(channel).await,
-        vec![STUB, STUB, STUB, Code::PermissionDenied, STUB]
+        vec![STUB, STUB, STUB, Code::PermissionDenied, STUB, STUB]
     );
     let metrics = scrape(svc.metrics).await;
     assert!(metrics.contains("ethswarm_acl_denied_total 1"), "{metrics}");
@@ -114,7 +129,7 @@ async fn acl_per_method() {
     .unwrap();
     let mut svc = start(config, engine_routes()).await;
     let channel = ipc::uds::connect(&svc.socket, me()).await.unwrap();
-    assert_eq!(engine_codes(channel).await, vec![Code::PermissionDenied; 5]);
+    assert_eq!(engine_codes(channel).await, vec![Code::PermissionDenied; 6]);
     svc.terminate();
     svc.task.await.unwrap().unwrap();
 
@@ -148,11 +163,11 @@ async fn acl_per_method() {
     let mut svc = start(config, engine_routes()).await;
     let path = svc.socket.socket_path();
     let chain = connect_as(u.chain, &[u.chain.1, group], path.clone()).unwrap();
-    assert_eq!(engine_codes(channel_over(chain).await).await, vec![STUB; 5]);
+    assert_eq!(engine_codes(channel_over(chain).await).await, vec![STUB; 6]);
     let api = connect_as(u.api, &[u.api.1], path.clone()).unwrap();
     assert_eq!(
         engine_codes(channel_over(api).await).await,
-        vec![Code::PermissionDenied; 5]
+        vec![Code::PermissionDenied; 6]
     );
     let other = connect_as(u.other, &[u.other.1], path).unwrap_err();
     assert_eq!(

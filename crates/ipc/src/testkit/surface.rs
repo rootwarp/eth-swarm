@@ -179,11 +179,25 @@ mod tests {
 
     #[test]
     fn unary_only_packages_have_no_stream_and_no_envelope() {
-        for pkg in ["ethswarm.engine.v1", "ethswarm.sync.v1", "ethswarm.api.v1"] {
+        for pkg in ["ethswarm.sync.v1", "ethswarm.api.v1"] {
             let s = surface(pkg);
             assert_eq!(s.streams().count(), 0, "{pkg}");
             assert!(!s.carries_envelopes(), "{pkg}");
         }
+    }
+
+    #[test]
+    fn engine_has_one_framed_bidi_stream_and_no_envelope() {
+        let s = surface("ethswarm.engine.v1");
+        let streams: Vec<&Rpc> = s.streams().collect();
+        assert_eq!(streams.len(), 1, "{streams:?}");
+        let gated = streams[0];
+        assert_eq!(
+            gated.path,
+            "/ethswarm.engine.v1.EngineService/ForkchoiceUpdatedGated"
+        );
+        assert!(gated.client_streaming && gated.server_streaming && gated.framed);
+        assert!(!s.carries_envelopes());
     }
 
     #[test]

@@ -294,6 +294,8 @@ no_envelopes!(
     ethswarm_proto::verify::PubkeyFeedResponseBody,
     ethswarm_proto::verify::BuilderKeyFeedRequestBody,
     ethswarm_proto::verify::BuilderKeyFeedResponseBody,
+    ethswarm_proto::engine::ForkchoiceUpdatedGatedRequestBody,
+    ethswarm_proto::engine::ForkchoiceUpdatedGatedResponseBody,
 );
 
 impl Envelopes for chain::ImportBatchRequestBody {
