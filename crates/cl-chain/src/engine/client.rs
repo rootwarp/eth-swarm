@@ -842,8 +842,10 @@ impl NewPayloadMetrics {
 /// whose answer is an [`ElVerdict`].
 ///
 /// - **One call, no retry.** Each call takes the next `seq` of the process's [`EngineSeq`], the
-///   one the [`FcuSender`] uses, once it has a connection. A failed call is
-///   [`ElVerdict::NotVerified`]; calling again is the caller's choice.
+///   one the [`FcuSender`] uses, once it has a connection. A call whose deadline has passed by
+///   then is [`Reason::Timeout`], unsent, and takes none: cl-engine runs calls in `seq` order,
+///   so a `seq` never sent would hold the next call until that call's own deadline. A failed
+///   call is [`ElVerdict::NotVerified`]; calling again is the caller's choice.
 /// - **The wait.** `timeout_ms` is 0, so cl-engine gives the EL the spec's 6 s
 ///   ([`NEW_PAYLOAD_V5_TIMEOUT`]) and answers `EngineError` `TIMEOUT` after it. The client takes
 ///   one deadline at the start of a call, [`NEW_PAYLOAD_CALL_TIMEOUT`] (8 s) away. It covers the
@@ -941,6 +943,12 @@ impl NewPayloadClient {
             Ok(client) => client,
             Err(reason) => return not_verified(reason),
         };
+        // Late once connected: not sent, and no `seq` taken, which would hold cl-engine's next
+        // call. The header's time left is read at the same instant.
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return not_verified(Reason::Timeout);
+        }
         let seq = self.seq.next();
         let mut request = tonic::Request::new(pb::NewPayloadRequest {
             seq,
@@ -952,7 +960,7 @@ impl NewPayloadClient {
             timeout_ms: 0,
         });
         // cl-engine sends the call only while the EL's wait and its margin fit in this header.
-        request.set_timeout(deadline.saturating_duration_since(tokio::time::Instant::now()));
+        request.set_timeout(deadline.saturating_duration_since(now));
         let call = client.new_payload(request);
         let response = tokio::select! {
             // The deadline first: tonic's own timer for the header ends the call then too.
@@ -991,6 +999,12 @@ impl NewPayloadClient {
     /// attempt, so no call's RPC runs under it. It ends at `deadline` too ([`Reason::Timeout`]):
     /// that attempt is bounded by its own call's deadline, not this one's. No connection is
     /// [`Reason::Connect`].
+    ///
+    /// A wait that ends at `deadline` changes no shared state. It gives up its place in the
+    /// lock's queue, opens nothing, and counts no failed attempt. The lock is a Tokio mutex, so
+    /// it is never poisoned. The call that holds it lets go when it ends or is dropped. A call
+    /// dropped while it connects stores no connection and counts no failure. So the next call
+    /// to get the lock opens a connection of its own.
     async fn connection(
         &self,
         deadline: tokio::time::Instant,
