@@ -683,6 +683,14 @@ impl Engine {
     const KEY: [u8; 32] = [7; 32];
 
     async fn start() -> Self {
+        let (engine, serve) = Self::bound().await;
+        serve();
+        engine
+    }
+
+    /// [`Engine::start`], with cl-engine's socket bound but not served yet. A connection waits in
+    /// the socket's backlog until `serve` is called.
+    async fn bound() -> (Self, impl FnOnce()) {
         let el = mock_el::MockEl::start(mock_el::Config {
             key: Self::KEY,
             skew: Duration::from_secs(60),
@@ -709,16 +717,19 @@ impl Engine {
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
         let (stop, stopped) = oneshot::channel::<()>();
         let limits = cl_engine::server::Limits::default();
-        tokio::spawn(cl_engine::server::serve(listener, server, limits, async {
-            let _ = stopped.await;
-        }));
-        Self {
+        let serve = move || {
+            tokio::spawn(cl_engine::server::serve(listener, server, limits, async {
+                let _ = stopped.await;
+            }));
+        };
+        let engine = Self {
             el,
             queue,
             socket,
             _dir: dir,
             _stop: stop,
-        }
+        };
+        (engine, serve)
     }
 
     /// The head hash of each forkchoiceUpdated that reached the EL, in order.
@@ -892,4 +903,142 @@ async fn a_late_invalid_for_a_superseded_head_comes_back_through_a_busy_cl_engin
     assert_eq!(metrics.errors(FcuErrorKind::Connect), 0);
     assert_eq!(metrics.sent(), 3);
     assert_eq!(start.elapsed(), Duration::from_millis(10_500));
+}
+
+/// How long the EL holds a newPayload that a forkchoiceUpdated waits behind. It is shorter than
+/// the call's send-by (1.5 s), so cl-engine would still send the call after it.
+const HELD_PAYLOAD: Duration = Duration::from_secs(1);
+
+/// A sender to `engine`'s socket that takes its `seq` from `seq`, and its metrics.
+fn engine_sender(engine: &Engine, seq: &EngineSeq) -> (FcuSender, FcuMetrics) {
+    let metrics = FcuMetrics::default();
+    let sender = FcuSender::spawn(&engine.socket, uid(), seq.clone(), metrics.clone());
+    (sender, metrics)
+}
+
+/// A newPayload of the block `payload_hash` with the next `seq`, on its own connection to
+/// `engine`. Returns once the call has reached the EL. The clock is still.
+async fn new_payload_at_the_el(
+    engine: &Engine,
+    seq: &EngineSeq,
+    payload_hash: Hash32,
+) -> JoinHandle<Result<Response<pb::NewPayloadResponse>, Status>> {
+    let channel = ipc::uds::connect_path(&engine.socket, uid()).await.unwrap();
+    let mut client = pb::engine_service_client::EngineServiceClient::new(channel);
+    let block = format!(r#"[{{"blockHash":"0x{}"}}]"#, hex::encode(payload_hash.0));
+    let request = pb::NewPayloadRequest {
+        seq: seq.next(),
+        params: Some(pb::VersionedData {
+            version: pb::EngineMethodVersion::GloasAmsterdam as i32,
+            encoding: pb::PayloadEncoding::Json as i32,
+            data: block.into_bytes(),
+        }),
+        timeout_ms: 0,
+    };
+    let payload = tokio::spawn(async move { client.new_payload(request).await });
+    let reached = || {
+        engine
+            .el
+            .requests()
+            .iter()
+            .any(|request| request.method == "engine_newPayloadV5")
+    };
+    within_wall(until(reached), WALL_LIMIT)
+        .await
+        .expect("the newPayload reaches the EL");
+    payload
+}
+
+/// Resolves once the sender's task has ended: its outcomes channel is closed then.
+async fn task_ended(sender: &FcuSender) {
+    let mut outcomes = sender.outcomes();
+    while outcomes.changed().await.is_ok() {}
+}
+
+/// After a halt, the sender's task ends, the EL has seen no forkchoiceUpdated, and no answer
+/// was put in the outcomes.
+async fn nothing_sent_after_the_halt(engine: &Engine, sender: &FcuSender) {
+    within_wall(task_ended(sender), WALL_LIMIT)
+        .await
+        .expect("the sender's task ends after the halt");
+    assert_eq!(
+        engine.heads(),
+        Vec::<Hash32>::new(),
+        "a forkchoiceUpdated reached the EL after the halt"
+    );
+    assert_eq!(
+        *sender.outcomes().borrow(),
+        None,
+        "an answer was put in the outcomes after the halt"
+    );
+    assert_eq!(sender.take_outcome(), None);
+}
+
+/// A forkchoiceUpdated waits in a real cl-engine's queue behind a newPayload that the EL holds.
+/// The sender halts. The EL then answers the newPayload, and cl-engine's worker reaches the
+/// call. The call never reaches the EL, the task ends, and no answer is put in the outcomes.
+#[tokio::test(start_paused = true)]
+async fn a_call_queued_behind_a_held_call_is_never_sent_after_the_halt() {
+    let _frozen = freeze();
+    let engine = Engine::start().await;
+    let payload_hash = hash(9);
+    engine
+        .el
+        .on_new_payload(payload_hash.0, mock_el::Reply::Delay(HELD_PAYLOAD));
+    let seq = EngineSeq::new();
+    let (sender, metrics) = engine_sender(&engine, &seq);
+    let payload = new_payload_at_the_el(&engine, &seq, payload_hash).await;
+    sender.send(args(1));
+    within_wall(until(|| engine.queue.waiting() == 1), WALL_LIMIT)
+        .await
+        .expect("the call reaches cl-engine's queue");
+    ForkchoiceSink::halt(&sender);
+    // The EL answers the newPayload, and the worker goes on to the call.
+    tokio::time::advance(HELD_PAYLOAD).await;
+    let answered = within_wall(payload, WALL_LIMIT)
+        .await
+        .expect("the newPayload is answered")
+        .unwrap()
+        .expect("the newPayload is answered")
+        .into_inner();
+    assert!(answered.error.is_none(), "{:?}", answered.error);
+    nothing_sent_after_the_halt(&engine, &sender).await;
+    assert_eq!(metrics.sent(), 1);
+}
+
+/// A forkchoiceUpdated waits in cl-engine for an earlier `seq` that has not come. The sender
+/// halts. Then the earlier `seq` is given back, and cl-engine's worker goes straight to the
+/// call's send. The call never reaches the EL, the task ends, and there is no outcome.
+#[tokio::test(start_paused = true)]
+async fn a_halt_just_before_cl_engine_reaches_the_call_stops_its_send() {
+    let _frozen = freeze();
+    let engine = Engine::start().await;
+    let seq = EngineSeq::new();
+    let missing = seq.next();
+    let (sender, metrics) = engine_sender(&engine, &seq);
+    sender.send(args(1));
+    within_wall(until(|| metrics.sent() == 1), WALL_LIMIT)
+        .await
+        .expect("the call is on its way to cl-engine");
+    ForkchoiceSink::halt(&sender);
+    engine.queue.release(missing).await.unwrap();
+    nothing_sent_after_the_halt(&engine, &sender).await;
+}
+
+/// The sender opens its connection and sends its call before cl-engine serves the socket. The
+/// sender halts. cl-engine then serves the connection and reads the call. The call never
+/// reaches the EL, the task ends, and there is no outcome.
+#[tokio::test(start_paused = true)]
+async fn a_call_sent_before_cl_engine_served_its_connection_is_not_sent_after_the_halt() {
+    let _frozen = freeze();
+    let (engine, serve) = Engine::bound().await;
+    let seq = EngineSeq::new();
+    let (sender, metrics) = engine_sender(&engine, &seq);
+    sender.send(args(1));
+    within_wall(until(|| metrics.sent() == 1), WALL_LIMIT)
+        .await
+        .expect("the call is on its way to cl-engine");
+    ForkchoiceSink::halt(&sender);
+    serve();
+    nothing_sent_after_the_halt(&engine, &sender).await;
 }
