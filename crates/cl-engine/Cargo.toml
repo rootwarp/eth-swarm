@@ -32,7 +32,14 @@ zeroize = "1"
 # O_NOFOLLOW open and fstat of the JWT credential; the features node-key uses.
 rustix = { version = "1", features = ["fs", "process"] }
 
+[features]
+# Makes test-only queue reads public (`Queue::waiting`), for the integration tests of cl-engine
+# and cl-chain. Only a `[dev-dependencies]` entry turns it on.
+test-support = []
+
 [dev-dependencies]
+# The integration tests read the queue through `test-support`.
+cl-engine = { path = ".", features = ["test-support"] }
 ipc = { path = "../ipc", features = ["testkit"] }
 hyper = { version = "1", features = ["server", "http1", "client", "http2"] }
 tempfile = "3"

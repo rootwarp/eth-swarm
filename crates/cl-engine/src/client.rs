@@ -522,21 +522,24 @@ impl Session {
         timeout: Duration,
     ) -> Result<Value, CallError> {
         let send_by = tokio::time::Instant::now() + timeout;
-        self.call_claimed(method, params, send_by, timeout, || true)
-            .await
+        self.call_claimed(method, params, send_by, timeout, || {
+            std::future::ready(true)
+        })
+        .await
     }
 
-    /// [`Session::call`] for the queue: the request goes on the wire only if `claim` returns
-    /// true, asked once the connection is ready to take it, so nothing is sent after `send_by`
-    /// or for a caller that has gone, however long the wait for the connection was. That wait
-    /// is bounded by `send_by`; the response by `timeout` from the send.
-    pub(crate) async fn call_claimed(
+    /// [`Session::call`] for the queue: the request goes on the wire only if `claim` resolves
+    /// to true. It is asked once the connection is ready to take the request. So nothing is
+    /// sent after `send_by`, or for a caller that has gone, however long the wait for the
+    /// connection was. That wait is bounded by `send_by`, and the response by `timeout` from the
+    /// send. A gated job's claim waits for its caller's word, for a bounded time.
+    pub(crate) async fn call_claimed<F: std::future::Future<Output = bool>>(
         &self,
         method: &str,
         params: &Value,
         send_by: tokio::time::Instant,
         timeout: Duration,
-        claim: impl FnOnce() -> bool,
+        claim: impl FnOnce() -> F,
     ) -> Result<Value, CallError> {
         // The EL never lists the exchange itself (`common.md`), so it is not gated.
         if method != EXCHANGE_CAPABILITIES
@@ -565,7 +568,7 @@ impl Session {
                 Ok(_) => CallError::Transport,
             });
         }
-        if !claim() {
+        if !claim().await {
             self.restore(generation, sender);
             return Err(CallError::Timeout);
         }

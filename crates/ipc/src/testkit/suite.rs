@@ -1087,7 +1087,7 @@ mod tests {
     /// A target that drops the link it is given and uses a v1-only, floor-1 one instead.
     fn ignores_its_link(_: Link) -> Target {
         let own = fixture::v1_link();
-        Target::new("ethswarm.engine.v1", Server::new(Routes::default()), own)
+        Target::new("ethswarm.sync.v1", Server::new(Routes::default()), own)
     }
 
     #[test]

@@ -87,8 +87,13 @@ bound by `ipc::uds::bind`. It is a trust boundary:
   unreadable credential, or a UID that is not a caller in the method ACL from config
   (`/etc/ethswarm/cl-engine.toml`; only cl-chain may be listed), closes it. Each handler checks
   the UID again from the connection info.
-- `ipc::acl::AclLayer` runs before the service: exact method paths, deny by default, so an
-  unknown or unlisted method is `PERMISSION_DENIED` before the body is decoded.
+- `ipc::acl::AclLayer` runs before the service: exact method paths, deny by default. So an
+  unknown or unlisted method is `PERMISSION_DENIED` before the body is decoded. cl-chain's
+  forkchoiceUpdated sender calls only `ForkchoiceUpdatedGated`, the stream whose send to the EL
+  waits for the caller's "go". So the ACL must allow
+  `/ethswarm.engine.v1.EngineService/ForkchoiceUpdatedGated` for cl-chain. Without it, each of
+  its forkchoiceUpdated calls is refused with `PERMISSION_DENIED`, and forkchoiceUpdated fails
+  closed. The unary `ForkchoiceUpdated` is not gated.
 - `Limits`: a request message over 32 MiB + 64 KiB is refused from its gRPC length prefix
   (`OUT_OF_RANGE`) before a buffer is allocated; responses are capped at 48 MiB + 64 KiB. Each
   request has a 10 s deadline (body read included), except forkchoiceUpdated, whose own is 12 s

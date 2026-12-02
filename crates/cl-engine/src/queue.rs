@@ -15,10 +15,11 @@
 //! call fails with [`CallError::Overloaded`].
 //!
 //! Every job has a deadline for being sent (its send-by), including while it waits for an
-//! earlier `seq`. A job is never sent after it or after its caller has gone (the [`Queue::call`]
-//! future was dropped); it is checked right before it is sent. Its `seq` is still used up, so
-//! later jobs do not wait for it. Once a job is sent, the EL gets its full response timeout,
-//! counted from the send: time spent queued never shortens it (execution-apis `common.md`).
+//! earlier `seq`. A job is never sent after it, or after its caller has gone (the
+//! [`Queue::call`] future was dropped). It is checked right before it is sent. Its `seq` is
+//! still used up, so later jobs do not wait for it. Once a job is sent, the EL gets its full
+//! response timeout, counted from the send. Time spent queued never shortens it
+//! (execution-apis `common.md`).
 //! Whether the caller gives up first or the worker sends first is settled by one
 //! compare-and-swap on the job's [`Claim`], so a job is either answered unsent or sent. The
 //! worker claims a job only once the connection is ready to take the request, right before the
@@ -27,16 +28,24 @@
 //!
 //! Time bounds. A job's send-by is `timeout` after it was queued ([`Queue::call`]), or earlier
 //! if its caller says so ([`Queue::call_by`]). One call can take its send-by wait, then up to
-//! `timeout` for the EL's response, so up to twice `timeout`. A caller that needs an end-to-end
-//! bound gives a send-by that leaves the whole response timeout inside it (forkchoiceUpdated
-//! with a caller deadline, [`crate::server`]), or treats a cut-off call as possibly applied.
+//! `timeout` for the EL's response, so up to twice `timeout`. A caller may need an end-to-end
+//! bound. It then gives a send-by that leaves the whole response timeout inside it
+//! (forkchoiceUpdated with a caller deadline, [`crate::server`]). Otherwise it treats a cut-off
+//! call as possibly applied.
+//!
+//! Gated jobs ([`Queue::call_gated`]). The worker asks a gated job's caller right before the send,
+//! after any reconnect and the send-by and caller checks. It sends the job only if the caller
+//! says "go" within [`GATE_REPLY_TIMEOUT`], and only then claims it. Otherwise the job is answered
+//! [`CallError::Timeout`] unsent, and the queue moves on in `seq` order. So the caller makes the
+//! send decision itself, at the last moment.
 //!
 //! Gaps. A `seq` that will never be called (its request was rejected before reaching the
 //! queue) should be given back with [`Queue::release`]; later jobs then run without waiting.
-//! If a gap is never filled or released, it is skipped when any job waiting behind it reaches
-//! its deadline, `timeout` after it was queued, whatever its send-by: that job is answered
-//! [`CallError::Timeout`] without being sent, and the queue advances to the lowest `seq` it holds. A missing `seq` that turns up after it was skipped
-//! fails with [`CallError::Sequence`] and is not sent, so nothing reaches the EL out of order.
+//! A gap may never be filled or released. It is then skipped when a job waiting behind it
+//! reaches its deadline: `timeout` after it was queued, whatever its send-by. That job is
+//! answered [`CallError::Timeout`] without being sent. The queue then advances to the lowest
+//! `seq` it holds. A missing `seq` that turns up after it was skipped fails with
+//! [`CallError::Sequence`]. It is not sent, so nothing reaches the EL out of order.
 
 use crate::client::{CallError, Config, Session, StartError};
 use serde_json::Value;
@@ -50,6 +59,63 @@ use tokio::time::Instant;
 /// Jobs waiting to be taken by the worker, and separately jobs waiting for an earlier `seq`.
 /// Large enough for the ordering test's 100 calls with room to spare.
 pub const QUEUE_DEPTH: usize = 256;
+
+/// How long the worker waits for a gated job's caller to answer its prompt ([`Gate`]). No answer
+/// by then counts as "stop": the job is answered unsent. The bound is exact. A word the worker
+/// reads at it or later is too late, also one that came just before. The worker runs no other
+/// job meanwhile. So this bound is what one silent caller can cost the queue.
+pub const GATE_REPLY_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// The worker's side of a gated job ([`Queue::call_gated`]).
+pub struct Gate(oneshot::Sender<GateAsk>);
+
+/// The caller's side of a [`Gate`]: it resolves when the worker is about to send the job. It
+/// fails if the job ends without a prompt, which means it was not sent.
+pub struct GatePrompt(oneshot::Receiver<GateAsk>);
+
+/// The worker's prompt for one gated job, waiting for the caller's word. Dropping it is a "stop".
+pub struct GateAsk(oneshot::Sender<bool>);
+
+/// A new gate: the [`Gate`] goes with the job, and its caller keeps the [`GatePrompt`].
+#[must_use]
+pub fn gate() -> (Gate, GatePrompt) {
+    let (gate, prompt) = oneshot::channel();
+    (Gate(gate), GatePrompt(prompt))
+}
+
+impl Gate {
+    /// Asks the caller. True only on its "go", read before [`GATE_REPLY_TIMEOUT`] has passed
+    /// since the prompt.
+    pub(crate) async fn ask(self) -> bool {
+        let (ask, word) = oneshot::channel();
+        let bound = Instant::now() + GATE_REPLY_TIMEOUT;
+        if self.0.send(GateAsk(ask)).is_err() {
+            return false;
+        }
+        let word = tokio::time::timeout_at(bound, word).await;
+        // The timer is checked only after the word. So a word read now may have come at the bound.
+        matches!(word, Ok(Ok(true))) && Instant::now() < bound
+    }
+}
+
+impl GatePrompt {
+    /// The worker's prompt. `None` if the job ended without one: it was not sent.
+    pub async fn prompted(self) -> Option<GateAsk> {
+        self.0.await.ok()
+    }
+}
+
+impl GateAsk {
+    /// The caller's word: `go` sends the job. Anything else answers it unsent.
+    pub fn answer(self, go: bool) {
+        let _ = self.0.send(go);
+    }
+
+    /// Resolves once the worker no longer waits for the word: its bound has passed.
+    pub async fn given_up(&mut self) {
+        self.0.closed().await;
+    }
+}
 
 /// Who got to a job first: its caller giving up at the deadline, or the worker sending it.
 #[derive(Clone, Default)]
@@ -89,6 +155,8 @@ struct Job {
     /// The EL's response timeout, counted from the send.
     timeout: Duration,
     claim: Claim,
+    /// Asked right before the send, for a gated job ([`Queue::call_gated`]).
+    gate: Option<Gate>,
     reply: oneshot::Sender<Result<Value, CallError>>,
 }
 
@@ -161,8 +229,8 @@ impl Queue {
     /// [`Queue::call`], with the job sent only up to `send_by` when given (and never later than
     /// `timeout` after it was queued). Past it, an unsent job is answered [`CallError::Timeout`]
     /// and nothing is sent, also if it had already passed. Once sent, the EL still gets the full
-    /// `timeout`. A job held behind a missing `seq` still makes the worker skip that gap only
-    /// `timeout` after it was queued, not at `send_by`.
+    /// `timeout`. A job may be held behind a missing `seq`. The worker still skips that gap
+    /// only `timeout` after the job was queued, not at `send_by`.
     pub async fn call_by(
         &self,
         seq: u64,
@@ -170,6 +238,36 @@ impl Queue {
         params: Value,
         timeout: Duration,
         send_by: Option<Instant>,
+    ) -> Result<Value, CallError> {
+        self.submit(seq, method, params, timeout, send_by, None)
+            .await
+    }
+
+    /// [`Queue::call_by`] for a job whose caller decides whether it is sent, at the last moment.
+    /// Right before the send, the worker asks through `gate` (see the module docs). It sends the
+    /// job only on "go". On "stop", no answer in time, or a dropped [`GateAsk`], the job is
+    /// answered [`CallError::Timeout`] unsent.
+    pub async fn call_gated(
+        &self,
+        seq: u64,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+        send_by: Option<Instant>,
+        gate: Gate,
+    ) -> Result<Value, CallError> {
+        self.submit(seq, method, params, timeout, send_by, Some(gate))
+            .await
+    }
+
+    async fn submit(
+        &self,
+        seq: u64,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+        send_by: Option<Instant>,
+        gate: Option<Gate>,
     ) -> Result<Value, CallError> {
         let deadline = Instant::now() + timeout;
         let send_by = send_by.map_or(deadline, |at| at.min(deadline));
@@ -183,6 +281,7 @@ impl Queue {
             send_by,
             timeout,
             claim: claim.clone(),
+            gate,
             reply,
         };
         match tokio::time::timeout_at(send_by, self.tx.send(Msg::Job(job))).await {
@@ -194,8 +293,10 @@ impl Queue {
         await_reply(rx, send_by, &claim).await
     }
 
-    /// Calls and released seqs handed to the worker that it has not taken yet, for callers that
-    /// watch the queue. Jobs it holds for an earlier `seq` are not counted.
+    /// Calls and released seqs handed to the worker that it has not taken yet, for tests that
+    /// watch the queue. Jobs it holds for an earlier `seq` are not counted. Only with the
+    /// `test-support` feature.
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn waiting(&self) -> usize {
         self.tx.max_capacity() - self.tx.capacity()
@@ -275,9 +376,9 @@ impl Queue {
     }
 }
 
-/// Waits for the worker's answer. At `send_by`, a job that has not been sent is abandoned
-/// (the worker will not send it); one already sent keeps waiting for its response, which the
-/// worker bounds by the job's response timeout. Dropping the future abandons the job too.
+/// Waits for the worker's answer. At `send_by`, a job that has not been sent is abandoned: the
+/// worker will not send it. One already sent keeps waiting for its response. The worker bounds
+/// that wait by the job's response timeout. Dropping the future abandons the job too.
 async fn await_reply(
     mut rx: oneshot::Receiver<Result<Value, CallError>>,
     send_by: Instant,
@@ -388,6 +489,7 @@ async fn run(
                     now.timeout,
                     &now.claim,
                     || now.reply.is_closed(),
+                    None,
                 )
                 .await;
                 let _ = now.reply.send(result);
@@ -443,11 +545,13 @@ async fn execute(session: &Session, job: Job) {
         job.timeout,
         &job.claim,
         || job.reply.is_closed(),
+        job.gate,
     )
     .await;
     let _ = job.reply.send(result);
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn dispatch_at(
     session: &Session,
     method: &str,
@@ -456,6 +560,7 @@ async fn dispatch_at(
     timeout: Duration,
     claim: &Claim,
     cancelled: impl Fn() -> bool,
+    gate: Option<Gate>,
 ) -> Result<Value, CallError> {
     if Instant::now() >= send_by {
         return Err(CallError::Timeout);
@@ -469,14 +574,24 @@ async fn dispatch_at(
             Ok(Ok(())) => {}
         }
     }
-    // Claimed once the connection is ready to take the request, right before the send: a
-    // caller that has gone or a send-by that passed while the connection was made ready
-    // (reconnect included) sends nothing. After the claim the caller can no longer abandon
-    // the job; the response gets the full timeout from the send, and a failure after this
-    // point is the caller's result.
+    // Claimed once the connection is ready to take the request, right before the send. A
+    // caller may have gone, or a send-by passed while the connection was made ready (reconnect
+    // included). Then nothing is sent. After the claim the caller can no longer abandon the
+    // job. The response gets the full timeout from the send, and a failure after this point is
+    // the caller's result. A gated job asks its caller first, and claims only on "go".
+    // The checks run again after the answer, which can come up to `GATE_REPLY_TIMEOUT` later.
+    let open = || !cancelled() && Instant::now() < send_by;
     session
-        .call_claimed(method, params, send_by, timeout, || {
-            !cancelled() && Instant::now() < send_by && claim.send()
+        .call_claimed(method, params, send_by, timeout, || async move {
+            if !open() {
+                return false;
+            }
+            if let Some(gate) = gate {
+                if !gate.ask().await || !open() {
+                    return false;
+                }
+            }
+            claim.send()
         })
         .await
 }
@@ -582,9 +697,9 @@ mod tests {
         );
     }
 
-    /// Seq 2 waits behind seq 1, which the EL holds. Its send-by passes first: its caller is
-    /// answered then, long before its own deadline, and seq 2 is never sent, also once seq 1 is
-    /// done and the worker reaches it.
+    /// Seq 2 waits behind seq 1, which the EL holds. Its send-by passes first. Its caller is
+    /// answered then, long before its own deadline. Seq 2 is never sent, also once seq 1 is done
+    /// and the worker reaches it.
     #[tokio::test]
     async fn a_job_whose_send_by_passes_while_it_waits_is_answered_and_never_sent() {
         let secret = test_secret([0x53; 32]);
@@ -632,8 +747,8 @@ mod tests {
     }
 
     /// Seq 2 waits behind a missing seq 1, and its send-by passes. The gap is still skipped only
-    /// at seq 2's deadline: seq 1 turning up after the send-by, before that deadline, runs in
-    /// order and is not refused as skipped.
+    /// at seq 2's deadline. Seq 1 may turn up after the send-by, before that deadline. It then
+    /// runs in order and is not refused as skipped.
     #[tokio::test]
     async fn a_passed_send_by_does_not_skip_an_earlier_missing_seq_before_the_deadline() {
         let secret = test_secret([0x54; 32]);
@@ -666,7 +781,7 @@ mod tests {
     }
 
     /// A job sent before its send-by gets its whole `timeout` for the EL's answer, counted from
-    /// the send: an answer after the send-by, inside the timeout, comes back.
+    /// the send. An answer after the send-by, inside the timeout, comes back.
     #[tokio::test]
     async fn a_job_sent_before_its_send_by_gets_its_full_timeout_for_the_answer() {
         let secret = test_secret([0x55; 32]);
@@ -934,6 +1049,72 @@ mod tests {
         assert!(
             !claim.send(),
             "the worker could still claim the job of a caller that is gone"
+        );
+    }
+
+    /// The caller's "go" is ready before the worker runs again. By then the clock is at the
+    /// reply bound, 250 ms, or just past it. The worker reads the word before it sees its timer.
+    /// The word is still too late, and the job is not sent.
+    #[tokio::test(start_paused = true)]
+    async fn a_go_read_at_the_reply_bound_is_too_late() {
+        for at in [Duration::from_millis(250), Duration::from_millis(251)] {
+            let (gate, prompt) = gate();
+            let asked = tokio::spawn(gate.ask());
+            let ask = prompt.prompted().await.expect("the worker asks");
+            // No await between the word and the clock's move: the worker has not run yet.
+            ask.answer(true);
+            tokio::time::advance(at).await;
+            assert!(
+                !asked.await.unwrap(),
+                "a go read {at:?} after the prompt was taken"
+            );
+        }
+    }
+
+    /// A "go" read just inside the reply bound, 249 ms after the prompt, is taken.
+    #[tokio::test(start_paused = true)]
+    async fn a_go_read_just_inside_the_reply_bound_is_taken() {
+        let (gate, prompt) = gate();
+        let asked = tokio::spawn(gate.ask());
+        let ask = prompt.prompted().await.expect("the worker asks");
+        ask.answer(true);
+        tokio::time::advance(Duration::from_millis(249)).await;
+        assert!(
+            asked.await.unwrap(),
+            "a go inside the reply bound was refused"
+        );
+    }
+
+    /// A gated job's send-by passes while the worker waits for its caller's word. The caller
+    /// then says "go" inside the reply bound. The worker reads the word before the caller's side
+    /// looks at the send-by again, so the job is not abandoned yet. It is still answered
+    /// `TIMEOUT`, and never sent.
+    #[tokio::test(start_paused = true)]
+    async fn a_go_after_the_send_by_is_not_sent_before_the_caller_looks_again() {
+        let _frozen = freeze();
+        let secret = test_secret([0x59; 32]);
+        let mock = MockEl::start(secret.expose_secret(), required_methods()).await;
+        let queue = queue_on(&mock, secret).await;
+        let send_by = Instant::now() + Duration::from_millis(100);
+        let (gate, prompt) = gate();
+        let method = "engine_forkchoiceUpdatedV4";
+        let timeout = Duration::from_secs(8);
+        let call = queue.call_gated(1, method, json!([1]), timeout, Some(send_by), gate);
+        tokio::pin!(call);
+        // The job is queued. Its caller's side is not polled again until the worker has read
+        // the word.
+        assert!(poll_once(call.as_mut()).await.is_pending());
+        let ask = prompt.prompted().await.expect("the worker asks");
+        tokio::time::advance(Duration::from_millis(150)).await;
+        ask.answer(true);
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        let answered = call.await;
+        assert!(matches!(answered, Err(CallError::Timeout)), "{answered:?}");
+        assert!(
+            !mock.seen().iter().any(|seen| seen.method == method),
+            "sent after its send-by"
         );
     }
 }

@@ -3,9 +3,10 @@
 //! no payload attributes, a halted sender sends nothing more, the caller takes each answer once,
 //! and a later answer does not replace an unread INVALID. Also the order of the waits on one call
 //! and the `[chain.engine]` config of its socket. These run on real time, except the test of a
-//! slow EL answer: it runs on paused time, held still ([`freeze`]), so only
-//! `tokio::time::advance` moves the clock. One test, also on paused time, runs the sender against
-//! a real cl-engine and `testkit`'s mock EL.
+//! slow EL answer. It runs on paused time, held still ([`freeze`]). So only
+//! `tokio::time::advance` moves the clock. The tests of a real cl-engine and `testkit`'s mock EL
+//! run on paused time too. The mock server serves `ForkchoiceUpdatedGated` as cl-engine does: a
+//! "ready" prompt, then the answer. A call reaches its EL only on "go".
 
 use cl_chain::engine::client::{
     EngineSeq, FcuErrorKind, FcuMetrics, FcuSender, BACKOFF_MAX, BACKOFF_MIN, FCU_CALL_TIMEOUT,
@@ -16,24 +17,34 @@ use cl_chain::probe::service::CHAIN_METHODS;
 use consensus_types::das;
 use consensus_types::primitives::{Hash32, U256};
 use ethswarm_proto::engine as pb;
+use ipc::frame::{Inbound, OutFrame};
+use ipc::link::Accepted;
 use pb::engine_service_server::{EngineService, EngineServiceServer};
+use pb::forkchoice_updated_gated_request_body::Step as Word;
+use pb::forkchoice_updated_gated_response_body::Step as Prompt;
 use prometheus_client::registry::Registry;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use testkit::mock_el;
 use tokio::sync::{mpsc, oneshot, Semaphore};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
-use tonic::{Request, Response, Status};
+use tokio_stream::wrappers::ReceiverStream;
+use tonic::{Request, Response, Status, Streaming};
 
 /// How long a test waits for something that should happen.
 const WAIT: Duration = Duration::from_secs(20);
 
-/// A mock engine.v1 server: it records each `ForkchoiceUpdated` request and its `grpc-timeout`,
-/// reports it on `arrived`, and answers once `gate` gives it a permit (a stalled EL until then):
-/// VALID, or the status [`MockEngine::answer`] set for the head hash.
+/// A mock engine.v1 server: it records each forkchoiceUpdated request's `grpc-timeout`. A
+/// `ForkchoiceUpdatedGated` call is prompted "ready" once `prompts` gives it a permit (at once
+/// unless [`MockEngine::hold_prompts`]). On "go", the call reaches the EL (this mock). It is
+/// recorded and reported on `arrived`. It is answered once `gate` gives it a permit (a stalled
+/// EL until then). The answer is VALID, or the status [`MockEngine::answer`] set for the head
+/// hash.
+/// On anything else it is answered `TIMEOUT` unsent, as cl-engine answers it.
 #[derive(Clone)]
 struct MockEngine {
     seen: Arc<Mutex<Vec<pb::ForkchoiceUpdatedRequest>>>,
@@ -41,6 +52,11 @@ struct MockEngine {
     arrived: mpsc::UnboundedSender<pb::ForkchoiceUpdatedRequest>,
     gate: Arc<Semaphore>,
     statuses: Arc<Mutex<HashMap<Vec<u8>, pb::PayloadStatusKind>>>,
+    prompts: Arc<Semaphore>,
+    /// Gated calls whose request has come, prompted or not.
+    requested: Arc<AtomicUsize>,
+    /// The word read on each prompt: "go" or "stop". `None` if the stream ended or broke first.
+    words: Arc<Mutex<Vec<Option<bool>>>>,
 }
 
 impl MockEngine {
@@ -52,8 +68,53 @@ impl MockEngine {
             arrived,
             gate: Arc::new(Semaphore::new(permits)),
             statuses: Arc::default(),
+            prompts: Arc::new(Semaphore::new(Semaphore::MAX_PERMITS)),
+            requested: Arc::default(),
+            words: Arc::default(),
         };
         (mock, rx)
+    }
+
+    /// Holds each prompt until `prompts` gives it a permit: the call waits in the queue.
+    fn hold_prompts(&mut self) {
+        self.prompts = Arc::new(Semaphore::new(0));
+    }
+
+    fn grpc_timeout<T>(&self, request: &Request<T>) {
+        let grpc_timeout = request
+            .metadata()
+            .get("grpc-timeout")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        self.grpc_timeouts.lock().unwrap().push(grpc_timeout);
+    }
+
+    /// The EL's answer to `req`, which has reached it.
+    async fn at_the_el(&self, req: pb::ForkchoiceUpdatedRequest) -> pb::ForkchoiceUpdatedResponse {
+        self.seen.lock().unwrap().push(req.clone());
+        let _ = self.arrived.send(req.clone());
+        self.gate.acquire().await.unwrap().forget();
+        let status = self
+            .statuses
+            .lock()
+            .unwrap()
+            .get(&req.head_block_hash)
+            .copied();
+        let (status, latest_valid_hash) = match status.unwrap_or(pb::PayloadStatusKind::Valid) {
+            pb::PayloadStatusKind::Valid => (pb::PayloadStatusKind::Valid, req.head_block_hash),
+            pb::PayloadStatusKind::Invalid => (pb::PayloadStatusKind::Invalid, hash(0x0f).to_vec()),
+            other => (other, Vec::new()),
+        };
+        pb::ForkchoiceUpdatedResponse {
+            seq: req.seq,
+            status: Some(pb::PayloadStatus {
+                status: status as i32,
+                latest_valid_hash,
+                validation_error: String::new(),
+            }),
+            payload_id: Vec::new(),
+            error: None,
+        }
     }
 
     /// Answers `status` to a call with the head `head`. INVALID carries a `latestValidHash`.
@@ -80,37 +141,71 @@ impl EngineService for MockEngine {
         &self,
         request: Request<pb::ForkchoiceUpdatedRequest>,
     ) -> Result<Response<pb::ForkchoiceUpdatedResponse>, Status> {
-        let grpc_timeout = request
-            .metadata()
-            .get("grpc-timeout")
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned);
-        self.grpc_timeouts.lock().unwrap().push(grpc_timeout);
-        let req = request.into_inner();
-        self.seen.lock().unwrap().push(req.clone());
-        let _ = self.arrived.send(req.clone());
-        self.gate.acquire().await.unwrap().forget();
-        let status = self
-            .statuses
-            .lock()
-            .unwrap()
-            .get(&req.head_block_hash)
-            .copied();
-        let (status, latest_valid_hash) = match status.unwrap_or(pb::PayloadStatusKind::Valid) {
-            pb::PayloadStatusKind::Valid => (pb::PayloadStatusKind::Valid, req.head_block_hash),
-            pb::PayloadStatusKind::Invalid => (pb::PayloadStatusKind::Invalid, hash(0x0f).to_vec()),
-            other => (other, Vec::new()),
+        self.grpc_timeout(&request);
+        Ok(Response::new(self.at_the_el(request.into_inner()).await))
+    }
+
+    type ForkchoiceUpdatedGatedStream =
+        ReceiverStream<Result<pb::ForkchoiceUpdatedGatedResponse, Status>>;
+
+    async fn forkchoice_updated_gated(
+        &self,
+        request: Request<Streaming<pb::ForkchoiceUpdatedGatedRequest>>,
+    ) -> Result<Response<Self::ForkchoiceUpdatedGatedStream>, Status> {
+        self.grpc_timeout(&request);
+        let link = ipc::testkit::fixture::v1_link();
+        let inbound = Inbound::new(request.into_inner());
+        let mut inbound = link.open(inbound).await.map_err(|e| e.to_status())?;
+        let step = |body: Option<Accepted<pb::ForkchoiceUpdatedGatedRequestBody>>| {
+            body.and_then(|accepted| accepted.body.step)
         };
-        Ok(Response::new(pb::ForkchoiceUpdatedResponse {
-            seq: req.seq,
-            status: Some(pb::PayloadStatus {
-                status: status as i32,
-                latest_valid_hash,
-                validation_error: String::new(),
-            }),
-            payload_id: Vec::new(),
-            error: None,
-        }))
+        let Some(Word::Request(req)) = step(inbound.body().await.ok().flatten()) else {
+            return Err(Status::invalid_argument("no request"));
+        };
+        self.requested.fetch_add(1, Ordering::SeqCst);
+        let (_, hello) = ipc::hello::stream_hello(&link.local()).unwrap();
+        let (frames, rx) = mpsc::channel(4);
+        frames
+            .try_send(Ok(pb::ForkchoiceUpdatedGatedResponse::hello(hello)))
+            .unwrap();
+        let body = |step| {
+            Ok(pb::ForkchoiceUpdatedGatedResponse::body(
+                pb::ForkchoiceUpdatedGatedResponseBody { step: Some(step) },
+            ))
+        };
+        let mock = self.clone();
+        tokio::spawn(async move {
+            mock.prompts.acquire().await.unwrap().forget();
+            if frames
+                .send(body(Prompt::Ready(pb::GatedSendReady {})))
+                .await
+                .is_err()
+            {
+                return;
+            }
+            let word = match step(inbound.body().await.ok().flatten()) {
+                Some(Word::Go(_)) => Some(true),
+                Some(Word::Stop(_)) => Some(false),
+                _ => None,
+            };
+            mock.words.lock().unwrap().push(word);
+            let answer = if word == Some(true) {
+                mock.at_the_el(req).await
+            } else {
+                pb::ForkchoiceUpdatedResponse {
+                    seq: req.seq,
+                    status: None,
+                    payload_id: Vec::new(),
+                    error: Some(pb::EngineError {
+                        kind: pb::EngineErrorKind::Timeout as i32,
+                        rpc_code: 0,
+                        message: "not sent".to_owned(),
+                    }),
+                }
+            };
+            let _ = frames.send(body(Prompt::Response(answer))).await;
+        });
+        Ok(Response::new(ReceiverStream::new(rx)))
     }
 
     async fn get_payload(
@@ -193,7 +288,8 @@ async fn next(
 fn sender(path: &Path) -> (FcuSender, FcuMetrics, Registry) {
     let mut registry = Registry::default();
     let metrics = FcuMetrics::register(&mut registry);
-    let sender = FcuSender::spawn(path, uid(), EngineSeq::new(), metrics.clone());
+    let link = ipc::testkit::fixture::v1_link();
+    let sender = FcuSender::spawn(path, uid(), link, EngineSeq::new(), metrics.clone());
     (sender, metrics, registry)
 }
 
@@ -348,6 +444,113 @@ async fn a_halted_sender_does_not_retry_a_lost_call() {
     let more = tokio::time::timeout(BACKOFF_MIN * 3, arrived.recv()).await;
     assert!(more.is_err(), "the lost call was tried again: {more:?}");
     assert!(mock.heads().is_empty());
+    server.stop().await;
+}
+
+/// Resolves once the sender's task has ended: its outcomes channel is closed then.
+async fn task_ended(sender: &FcuSender) {
+    let mut outcomes = sender.outcomes();
+    while outcomes.changed().await.is_ok() {}
+}
+
+/// cl-engine holds a call and has not prompted for it yet. The sender halts, and then the prompt
+/// comes. The sender answers "stop". The call never reaches the EL, its unsent answer is no
+/// outcome, and the task ends. Needs the gated stream, so it came with it.
+#[tokio::test]
+async fn a_halt_while_the_prompt_is_pending_is_answered_stop() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("engine.sock");
+    let (mut mock, mut arrived) = MockEngine::new(Semaphore::MAX_PERMITS);
+    mock.hold_prompts();
+    let server = Server::start(&path, mock.clone());
+    let (sender, metrics, _registry) = sender(&path);
+    sender.send(args(1));
+    tokio::time::timeout(WAIT, async {
+        while mock.requested.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the call reaches cl-engine");
+    ForkchoiceSink::halt(&sender);
+    mock.prompts.add_permits(1);
+    tokio::time::timeout(WAIT, task_ended(&sender))
+        .await
+        .expect("the sender's task ends after the halt");
+    tokio::time::timeout(WAIT, async {
+        while mock.words.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("cl-engine reads the sender's word");
+    assert_eq!(
+        *mock.words.lock().unwrap(),
+        [Some(false)],
+        "the word that reached the stream after the halt"
+    );
+    assert!(
+        mock.heads().is_empty(),
+        "a call reached the EL after the halt"
+    );
+    assert!(arrived.try_recv().is_err());
+    assert_eq!(*sender.outcomes().borrow(), None);
+    assert_eq!(sender.take_outcome(), None);
+    assert_eq!(metrics.sent(), 1);
+    server.stop().await;
+}
+
+/// How long a halt may take while the caller holds a borrow of the outcomes. Without the
+/// borrow it takes no time at all.
+const HALT_WAIT: Duration = Duration::from_secs(2);
+
+/// The caller holds a borrow of [`FcuSender::outcomes`] while the task publishes an answer. On
+/// another thread, the sender is then halted and sent new arguments. Neither waits for the
+/// borrow. The task publishes the answer once the borrow is dropped: the call was cleared before
+/// the halt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_held_outcomes_borrow_does_not_hold_up_a_halt_while_an_answer_is_published() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("engine.sock");
+    let (mock, _arrived) = MockEngine::new(Semaphore::MAX_PERMITS);
+    let server = Server::start(&path, mock.clone());
+    let (sender, _metrics, _registry) = sender(&path);
+    let outcomes = sender.outcomes();
+    let borrowed = outcomes.borrow();
+    sender.send(args(1));
+    // The answer is unread once the task is publishing it.
+    let wall = std::time::Instant::now();
+    let taken = loop {
+        if let Some(outcome) = sender.take_outcome() {
+            break outcome;
+        }
+        assert!(wall.elapsed() < WAIT, "the call was not answered");
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    let (halted, halt_done) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            ForkchoiceSink::halt(&sender);
+            sender.send(args(2));
+            let _ = halted.send(());
+        });
+        let done = halt_done.recv_timeout(HALT_WAIT).is_ok();
+        drop(borrowed);
+        assert!(done, "the halt waited for the caller's outcomes borrow");
+    });
+    let published = outcomes.clone();
+    tokio::time::timeout(WAIT, async {
+        while published.borrow().is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the answer is published once the borrow is dropped");
+    assert_eq!(*published.borrow(), Some(taken));
+    tokio::time::timeout(WAIT, task_ended(&sender))
+        .await
+        .expect("the sender's task ends after the halt");
+    assert_eq!(mock.heads(), [hash(1).to_vec()]);
     server.stop().await;
 }
 
@@ -511,8 +714,8 @@ async fn a_slow_invalid_within_the_el_wait_is_kept() {
 }
 
 /// One forkchoiceUpdated call has three waits, and they end in this order. cl-engine's wait for
-/// the EL ends first (cl-chain's copy of it is cl-engine's own), so cl-engine answers, with the
-/// EL's status or its `TIMEOUT`, while the sender still waits. The sender's wait ends next. It
+/// the EL ends first (cl-chain's copy of it is cl-engine's own). So cl-engine answers while the
+/// sender still waits, with the EL's status or its `TIMEOUT`. The sender's wait ends next. It
 /// goes out as the request's `grpc-timeout`. cl-engine sends a queued call only if the EL wait
 /// and its margin fit inside it. cl-engine's request deadline for forkchoiceUpdated ends last;
 /// it bounds a caller that sends no header.
@@ -683,6 +886,14 @@ impl Engine {
     const KEY: [u8; 32] = [7; 32];
 
     async fn start() -> Self {
+        let (engine, serve) = Self::bound().await;
+        serve();
+        engine
+    }
+
+    /// [`Engine::start`], with cl-engine's socket bound but not served yet. A connection waits in
+    /// the socket's backlog until `serve` is called.
+    async fn bound() -> (Self, impl FnOnce()) {
         let el = mock_el::MockEl::start(mock_el::Config {
             key: Self::KEY,
             skew: Duration::from_secs(60),
@@ -697,7 +908,7 @@ impl Engine {
             .unwrap_or_else(|err| panic!("{err}"));
         let mut tables = ipc::acl::AclTables::default();
         tables.callers.insert("cl-chain".into(), uid());
-        for method in ["NewPayload", "ForkchoiceUpdated"] {
+        for method in ["NewPayload", "ForkchoiceUpdated", "ForkchoiceUpdatedGated"] {
             let path = format!("/ethswarm.engine.v1.EngineService/{method}");
             tables.methods.insert(path, vec!["cl-chain".into()]);
         }
@@ -709,16 +920,19 @@ impl Engine {
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
         let (stop, stopped) = oneshot::channel::<()>();
         let limits = cl_engine::server::Limits::default();
-        tokio::spawn(cl_engine::server::serve(listener, server, limits, async {
-            let _ = stopped.await;
-        }));
-        Self {
+        let serve = move || {
+            tokio::spawn(cl_engine::server::serve(listener, server, limits, async {
+                let _ = stopped.await;
+            }));
+        };
+        let engine = Self {
             el,
             queue,
             socket,
             _dir: dir,
             _stop: stop,
-        }
+        };
+        (engine, serve)
     }
 
     /// The head hash of each forkchoiceUpdated that reached the EL, in order.
@@ -761,10 +975,6 @@ async fn until(done: impl Fn() -> bool) {
     }
 }
 
-/// How long the test waits for a step that only a send-by brings about. Without one, the test
-/// goes on and fails where the late INVALID is lost.
-const SEND_BY_STEP: Duration = Duration::from_secs(2);
-
 /// End to end on paused time, held still: the real sender, a real cl-engine and the mock EL. The
 /// EL holds a newPayload (the first `seq`) for 3 s, and the first head waits behind it. At its
 /// send-by (1.5 s) cl-engine answers `TIMEOUT` unsent, and the sender tries the head again after
@@ -790,7 +1000,8 @@ async fn a_late_invalid_for_a_superseded_head_comes_back_through_a_busy_cl_engin
     let seq = EngineSeq::new();
     let mut registry = Registry::default();
     let metrics = FcuMetrics::register(&mut registry);
-    let sender = FcuSender::spawn(&engine.socket, uid(), seq.clone(), metrics.clone());
+    let link = ipc::testkit::fixture::v1_link();
+    let sender = FcuSender::spawn(&engine.socket, uid(), link, seq.clone(), metrics.clone());
     let start = Instant::now();
 
     let channel = ipc::uds::connect_path(&engine.socket, uid()).await.unwrap();
@@ -824,10 +1035,14 @@ async fn a_late_invalid_for_a_superseded_head_comes_back_through_a_busy_cl_engin
     // 1.5 s: the send-by, 10 s less the 8 s EL wait and the 0.5 s margin.
     tokio::time::advance(Duration::from_millis(1500)).await;
     let unsent = || metrics.errors(FcuErrorKind::Engine) == 1;
-    let _ = within_wall(until(unsent), SEND_BY_STEP).await;
+    within_wall(until(unsent), WALL_LIMIT)
+        .await
+        .expect("cl-engine answers the first head TIMEOUT unsent at its send-by");
     // 2.5 s: the backoff is over, and the first head waits behind the newPayload again.
     tokio::time::advance(Duration::from_secs(1)).await;
-    let _ = within_wall(until(|| engine.queue.waiting() == 2), SEND_BY_STEP).await;
+    within_wall(until(|| engine.queue.waiting() == 2), WALL_LIMIT)
+        .await
+        .expect("the first head waits in cl-engine's queue again");
     // 3 s: the newPayload is answered, and the first head goes to the EL.
     tokio::time::advance(Duration::from_millis(500)).await;
     within_wall(until(|| engine.heads() == [hash(1)]), WALL_LIMIT)
@@ -850,7 +1065,9 @@ async fn a_late_invalid_for_a_superseded_head_comes_back_through_a_busy_cl_engin
     // 10.5 s: the EL answers INVALID for the first head.
     tokio::time::advance(Duration::from_millis(500)).await;
     let first_answer = || sender.outcomes().borrow().is_some();
-    let _ = within_wall(until(first_answer), SEND_BY_STEP).await;
+    within_wall(until(first_answer), WALL_LIMIT)
+        .await
+        .expect("the EL's INVALID for the first head reaches the sender");
     let taken = sender
         .take_outcome()
         .expect("the late INVALID for the superseded head was lost");
@@ -892,4 +1109,137 @@ async fn a_late_invalid_for_a_superseded_head_comes_back_through_a_busy_cl_engin
     assert_eq!(metrics.errors(FcuErrorKind::Connect), 0);
     assert_eq!(metrics.sent(), 3);
     assert_eq!(start.elapsed(), Duration::from_millis(10_500));
+}
+
+/// How long the EL holds a newPayload that a forkchoiceUpdated waits behind. It is shorter than
+/// the call's send-by (1.5 s), so cl-engine would still send the call after it.
+const HELD_PAYLOAD: Duration = Duration::from_secs(1);
+
+/// A sender to `engine`'s socket that takes its `seq` from `seq`, and its metrics.
+fn engine_sender(engine: &Engine, seq: &EngineSeq) -> (FcuSender, FcuMetrics) {
+    let metrics = FcuMetrics::default();
+    let link = ipc::testkit::fixture::v1_link();
+    let sender = FcuSender::spawn(&engine.socket, uid(), link, seq.clone(), metrics.clone());
+    (sender, metrics)
+}
+
+/// A newPayload of the block `payload_hash` with the next `seq`, on its own connection to
+/// `engine`. Returns once the call has reached the EL. The clock is still.
+async fn new_payload_at_the_el(
+    engine: &Engine,
+    seq: &EngineSeq,
+    payload_hash: Hash32,
+) -> JoinHandle<Result<Response<pb::NewPayloadResponse>, Status>> {
+    let channel = ipc::uds::connect_path(&engine.socket, uid()).await.unwrap();
+    let mut client = pb::engine_service_client::EngineServiceClient::new(channel);
+    let block = format!(r#"[{{"blockHash":"0x{}"}}]"#, hex::encode(payload_hash.0));
+    let request = pb::NewPayloadRequest {
+        seq: seq.next(),
+        params: Some(pb::VersionedData {
+            version: pb::EngineMethodVersion::GloasAmsterdam as i32,
+            encoding: pb::PayloadEncoding::Json as i32,
+            data: block.into_bytes(),
+        }),
+        timeout_ms: 0,
+    };
+    let payload = tokio::spawn(async move { client.new_payload(request).await });
+    let reached = || {
+        engine
+            .el
+            .requests()
+            .iter()
+            .any(|request| request.method == "engine_newPayloadV5")
+    };
+    within_wall(until(reached), WALL_LIMIT)
+        .await
+        .expect("the newPayload reaches the EL");
+    payload
+}
+
+/// After a halt, the sender's task ends, the EL has seen no forkchoiceUpdated, and no answer
+/// was put in the outcomes.
+async fn nothing_sent_after_the_halt(engine: &Engine, sender: &FcuSender) {
+    within_wall(task_ended(sender), WALL_LIMIT)
+        .await
+        .expect("the sender's task ends after the halt");
+    assert_eq!(
+        engine.heads(),
+        Vec::<Hash32>::new(),
+        "a forkchoiceUpdated reached the EL after the halt"
+    );
+    assert_eq!(
+        *sender.outcomes().borrow(),
+        None,
+        "an answer was put in the outcomes after the halt"
+    );
+    assert_eq!(sender.take_outcome(), None);
+}
+
+/// A forkchoiceUpdated waits in a real cl-engine's queue behind a newPayload that the EL holds.
+/// The sender halts. The EL then answers the newPayload, and cl-engine's worker reaches the
+/// call. The call never reaches the EL, the task ends, and no answer is put in the outcomes.
+#[tokio::test(start_paused = true)]
+async fn a_call_queued_behind_a_held_call_is_never_sent_after_the_halt() {
+    let _frozen = freeze();
+    let engine = Engine::start().await;
+    let payload_hash = hash(9);
+    engine
+        .el
+        .on_new_payload(payload_hash.0, mock_el::Reply::Delay(HELD_PAYLOAD));
+    let seq = EngineSeq::new();
+    let (sender, metrics) = engine_sender(&engine, &seq);
+    let payload = new_payload_at_the_el(&engine, &seq, payload_hash).await;
+    sender.send(args(1));
+    within_wall(until(|| engine.queue.waiting() == 1), WALL_LIMIT)
+        .await
+        .expect("the call reaches cl-engine's queue");
+    ForkchoiceSink::halt(&sender);
+    // The EL answers the newPayload, and the worker goes on to the call.
+    tokio::time::advance(HELD_PAYLOAD).await;
+    let answered = within_wall(payload, WALL_LIMIT)
+        .await
+        .expect("the newPayload is answered")
+        .unwrap()
+        .expect("the newPayload is answered")
+        .into_inner();
+    assert!(answered.error.is_none(), "{:?}", answered.error);
+    nothing_sent_after_the_halt(&engine, &sender).await;
+    assert_eq!(metrics.sent(), 1);
+}
+
+/// A forkchoiceUpdated waits in cl-engine for an earlier `seq` that has not come. The sender
+/// halts. Then the earlier `seq` is given back, and cl-engine's worker goes straight to the
+/// call's send. The call never reaches the EL, the task ends, and there is no outcome.
+#[tokio::test(start_paused = true)]
+async fn a_halt_just_before_cl_engine_reaches_the_call_stops_its_send() {
+    let _frozen = freeze();
+    let engine = Engine::start().await;
+    let seq = EngineSeq::new();
+    let missing = seq.next();
+    let (sender, metrics) = engine_sender(&engine, &seq);
+    sender.send(args(1));
+    within_wall(until(|| metrics.sent() == 1), WALL_LIMIT)
+        .await
+        .expect("the call is on its way to cl-engine");
+    ForkchoiceSink::halt(&sender);
+    engine.queue.release(missing).await.unwrap();
+    nothing_sent_after_the_halt(&engine, &sender).await;
+}
+
+/// The sender opens its connection and sends its call before cl-engine serves the socket. The
+/// sender halts. cl-engine then serves the connection and reads the call. The call never
+/// reaches the EL, the task ends, and there is no outcome.
+#[tokio::test(start_paused = true)]
+async fn a_call_sent_before_cl_engine_served_its_connection_is_not_sent_after_the_halt() {
+    let _frozen = freeze();
+    let (engine, serve) = Engine::bound().await;
+    let seq = EngineSeq::new();
+    let (sender, metrics) = engine_sender(&engine, &seq);
+    sender.send(args(1));
+    within_wall(until(|| metrics.sent() == 1), WALL_LIMIT)
+        .await
+        .expect("the call is on its way to cl-engine");
+    ForkchoiceSink::halt(&sender);
+    serve();
+    nothing_sent_after_the_halt(&engine, &sender).await;
 }

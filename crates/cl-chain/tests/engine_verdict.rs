@@ -250,6 +250,16 @@ impl EngineService for MockEngine {
         Err(Status::unimplemented("mock"))
     }
 
+    type ForkchoiceUpdatedGatedStream =
+        ReceiverStream<Result<pb::ForkchoiceUpdatedGatedResponse, Status>>;
+
+    async fn forkchoice_updated_gated(
+        &self,
+        _: Request<tonic::Streaming<pb::ForkchoiceUpdatedGatedRequest>>,
+    ) -> Result<Response<Self::ForkchoiceUpdatedGatedStream>, Status> {
+        Err(Status::unimplemented("mock"))
+    }
+
     async fn get_payload(
         &self,
         _: Request<pb::GetPayloadRequest>,

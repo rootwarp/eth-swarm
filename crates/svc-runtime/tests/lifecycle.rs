@@ -71,6 +71,14 @@ impl EngineService for SlowEngine {
     ) -> Result<Response<pb::ForkchoiceUpdatedResponse>, Status> {
         Err(Status::unimplemented("test"))
     }
+    type ForkchoiceUpdatedGatedStream =
+        tokio_stream::Empty<Result<pb::ForkchoiceUpdatedGatedResponse, Status>>;
+    async fn forkchoice_updated_gated(
+        &self,
+        _: Request<tonic::Streaming<pb::ForkchoiceUpdatedGatedRequest>>,
+    ) -> Result<Response<Self::ForkchoiceUpdatedGatedStream>, Status> {
+        Err(Status::unimplemented("test"))
+    }
     async fn get_payload(
         &self,
         _: Request<pb::GetPayloadRequest>,

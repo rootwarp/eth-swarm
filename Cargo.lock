@@ -1092,6 +1092,7 @@ name = "cl-engine"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "cl-engine",
  "data-encoding",
  "ethswarm-proto",
  "hmac 0.13.0",

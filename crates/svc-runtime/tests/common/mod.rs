@@ -16,12 +16,13 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 /// Every `ethswarm.engine.v1` method.
-pub const ENGINE_METHODS: [&str; 5] = [
+pub const ENGINE_METHODS: [&str; 6] = [
     "/ethswarm.engine.v1.EngineService/NewPayload",
     "/ethswarm.engine.v1.EngineService/ForkchoiceUpdated",
     "/ethswarm.engine.v1.EngineService/GetPayload",
     "/ethswarm.engine.v1.EngineService/GetBlobs",
     "/ethswarm.engine.v1.EngineService/ExchangeCapabilities",
+    "/ethswarm.engine.v1.EngineService/ForkchoiceUpdatedGated",
 ];
 
 pub fn me() -> u32 {

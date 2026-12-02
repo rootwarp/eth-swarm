@@ -13,7 +13,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use ethswarm_proto::common::{Envelope, Hello};
-use ethswarm_proto::{chain, discv5, p2p, store, verify};
+use ethswarm_proto::{chain, discv5, engine, p2p, store, verify};
 use http::uri::PathAndQuery;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
@@ -209,6 +209,30 @@ impl FromEnvelopes for discv5::WatchPeersResponseBody {
     }
 }
 
+/// The call first, then `stop`.
+impl FromEnvelopes for engine::ForkchoiceUpdatedGatedRequestBody {
+    fn from_envelopes(_: Vec<Envelope>, index: u64) -> Self {
+        use engine::forkchoice_updated_gated_request_body::Step;
+        let step = match index {
+            0 => Step::Request(engine::ForkchoiceUpdatedRequest::default()),
+            _ => Step::Stop(engine::GatedSendStop {}),
+        };
+        Self { step: Some(step) }
+    }
+}
+
+/// The prompt first, then the answer.
+impl FromEnvelopes for engine::ForkchoiceUpdatedGatedResponseBody {
+    fn from_envelopes(_: Vec<Envelope>, index: u64) -> Self {
+        use engine::forkchoice_updated_gated_response_body::Step;
+        let step = match index {
+            0 => Step::Ready(engine::GatedSendReady {}),
+            _ => Step::Response(engine::ForkchoiceUpdatedResponse::default()),
+        };
+        Self { step: Some(step) }
+    }
+}
+
 /// The service a probe's RPC belongs to.
 pub trait ServiceName: Send + Sync + 'static {
     /// `<package>.<Service>`.
@@ -234,6 +258,7 @@ service_names!(
     NetworkService = "ethswarm.p2p.v1.NetworkService",
     DiscoveryService = "ethswarm.discv5.v1.DiscoveryService",
     VerifyService = "ethswarm.verify.v1.VerifyService",
+    EngineService = "ethswarm.engine.v1.EngineService",
 );
 
 fn steps_to_messages<M>(steps: &[Step]) -> Vec<M>
@@ -770,6 +795,20 @@ pub fn verify_bls() -> Arc<dyn Probe> {
         VerifyService,
     >::new(
         "/ethswarm.verify.v1.VerifyService/VerifyBls",
+        false,
+        false,
+    ))
+}
+
+/// `engine.v1.EngineService/ForkchoiceUpdatedGated`: bidi, no envelopes.
+#[must_use]
+pub fn engine_forkchoice_updated_gated() -> Arc<dyn Probe> {
+    Arc::new(BidiProbe::<
+        engine::ForkchoiceUpdatedGatedRequest,
+        engine::ForkchoiceUpdatedGatedResponse,
+        EngineService,
+    >::new(
+        "/ethswarm.engine.v1.EngineService/ForkchoiceUpdatedGated",
         false,
         false,
     ))

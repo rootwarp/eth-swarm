@@ -18,9 +18,15 @@
 //! - Requests the EL could not take as specified are refused before the queue (and their `seq`
 //!   released): lengths of `DATA` fields, at most 128 versioned hashes per getBlobs, and a
 //!   caller's `timeout_ms` only ever raises the spec wait (up to the method's request deadline).
-//! - A forkchoiceUpdated whose caller sent a `grpc-timeout` is sent to the EL only while its
-//!   whole EL wait can end inside that timeout; otherwise it is answered `TIMEOUT` unsent. The
-//!   timeout counts only up to the method's request deadline.
+//! - A forkchoiceUpdated may come with a caller's `grpc-timeout`. It is then sent to the EL only
+//!   while its whole EL wait can end inside that timeout. Otherwise it is answered `TIMEOUT`
+//!   unsent. The timeout counts only up to the method's request deadline.
+//! - `ForkchoiceUpdatedGated` is forkchoiceUpdated on a stream: the same checks, queue job and
+//!   deadlines. Right before the send, the worker asks the caller on the stream ([`Gate`]). The
+//!   call goes to the EL only on the caller's "go". The unary `ForkchoiceUpdated` is not gated.
+//!   cl-chain's forkchoiceUpdated sender calls only the gated method. So the method ACL must
+//!   allow `/ethswarm.engine.v1.EngineService/ForkchoiceUpdatedGated` for cl-chain. Without it,
+//!   each of its calls is refused with `PERMISSION_DENIED`: forkchoiceUpdated fails closed.
 //! - Errors and logs carry codes, UIDs and fixed text: never the secret or a payload.
 //!
 //! The socket itself comes from [`ipc::uds::bind`] (owned directory, stale socket removed only
@@ -29,13 +35,18 @@ use crate::client::{
     CallError, FORKCHOICE_UPDATED_TIMEOUT, GET_BLOBS_TIMEOUT, GET_PAYLOAD_TIMEOUT,
     NEW_PAYLOAD_TIMEOUT, NEW_PAYLOAD_V5_TIMEOUT,
 };
-use crate::queue::Queue;
+use crate::queue::{self, Gate, GateAsk, GatePrompt, Queue, GATE_REPLY_TIMEOUT};
 use ethswarm_proto::common::ErrorCode;
 use ethswarm_proto::engine as pb;
 use ipc::acl::{AclLayer, MethodAcl};
 use ipc::error::{to_status, wire_error};
-use ipc::Link;
+use ipc::frame::{Inbound, OutFrame};
+use ipc::hello::stream_hello;
+use ipc::link::{Accepted, Guarded};
+use ipc::{ContractError, Link};
 use pb::engine_service_server::{EngineService, EngineServiceServer};
+use pb::forkchoice_updated_gated_request_body::Step as GatedStep;
+use pb::forkchoice_updated_gated_response_body::Step as GatedReply;
 use prost::Message as _;
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -51,7 +62,7 @@ use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 use tokio::time::{Instant, Sleep};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::server::{Connected, UdsConnectInfo};
-use tonic::{Code, Request, Response, Status};
+use tonic::{Code, Request, Response, Status, Streaming};
 
 /// The Engine API adapter. JSON params go to the EL as JSON-RPC params; the result is copied
 /// back into the proto messages without being read as a consensus object.
@@ -113,6 +124,168 @@ impl EngineServer {
         let _ = self.queue.release(seq).await;
         status
     }
+
+    /// The queue job of a forkchoiceUpdated, or the refusal of a request the EL could not take.
+    async fn forkchoice_job(&self, req: &pb::ForkchoiceUpdatedRequest) -> Result<FcuJob, Status> {
+        let version = req
+            .payload_attributes
+            .as_ref()
+            .map(|attrs| attrs.version)
+            .unwrap_or(pb::EngineMethodVersion::GloasAmsterdam as i32);
+        let prepared = (|| {
+            let method = forkchoice_method(version)?;
+            if let Some(attrs) = &req.payload_attributes {
+                require_json(attrs.encoding)?;
+            }
+            let params = forkchoice_params(method, req)
+                .map_err(|_| contract("forkchoice params are malformed"))?;
+            Ok((method, params))
+        })();
+        let (method, params) = match prepared {
+            Ok(prepared) => prepared,
+            Err(status) => return Err(self.refuse(req.seq, status).await),
+        };
+        let timeout = timeout_of(
+            req.timeout_ms,
+            spec_timeout(method),
+            self.forkchoice_max_wait,
+        );
+        Ok(FcuJob {
+            seq: req.seq,
+            method,
+            params,
+            timeout,
+        })
+    }
+
+    /// Runs `job` in the queue, gated by `gate` if given, and gives its answer. A caller with a
+    /// `grpc-timeout` gets a send-by ([`forkchoice_send_by`]).
+    async fn forkchoice_answer(
+        &self,
+        job: FcuJob,
+        caller: Option<CallerDeadline>,
+        gate: Option<Gate>,
+    ) -> pb::ForkchoiceUpdatedResponse {
+        let FcuJob {
+            seq,
+            method,
+            params,
+            timeout,
+        } = job;
+        let send_by = caller.map(|CallerDeadline(at)| forkchoice_send_by(at, timeout));
+        let answer = match gate {
+            None => {
+                self.queue
+                    .call_by(seq, method, params, timeout, send_by)
+                    .await
+            }
+            Some(gate) => {
+                self.queue
+                    .call_gated(seq, method, params, timeout, send_by, gate)
+                    .await
+            }
+        };
+        match answer {
+            Ok(result) => {
+                // `payloadId` is `DATA|null`, 8 bytes (paris.md): anything else is malformed.
+                let decoded = result
+                    .get("payloadStatus")
+                    .and_then(payload_status)
+                    .zip(data_or_null(result.get("payloadId"), PAYLOAD_ID_BYTES));
+                let (status, payload_id) = decoded.unzip();
+                pb::ForkchoiceUpdatedResponse {
+                    seq,
+                    error: status
+                        .is_none()
+                        .then(|| failure_error(CallError::BadResponse)),
+                    status,
+                    payload_id: payload_id.unwrap_or_default(),
+                }
+            }
+            Err(err) => pb::ForkchoiceUpdatedResponse {
+                seq,
+                status: None,
+                payload_id: Vec::new(),
+                error: Some(failure_error(err)),
+            },
+        }
+    }
+}
+
+/// A forkchoiceUpdated ready for the queue.
+struct FcuJob {
+    seq: u64,
+    method: &'static str,
+    params: Value,
+    timeout: Duration,
+}
+
+/// The inbound side of a `ForkchoiceUpdatedGated` stream, after the caller's hello.
+type GatedInbound = Guarded<Streaming<pb::ForkchoiceUpdatedGatedRequest>>;
+
+/// The frames cl-engine sends on a `ForkchoiceUpdatedGated` stream.
+type GatedFrames = mpsc::Sender<Result<pb::ForkchoiceUpdatedGatedResponse, Status>>;
+
+/// A body of a `ForkchoiceUpdatedGated` response.
+fn gated_body(step: GatedReply) -> Result<pb::ForkchoiceUpdatedGatedResponse, Status> {
+    Ok(pb::ForkchoiceUpdatedGatedResponse::body(
+        pb::ForkchoiceUpdatedGatedResponseBody { step: Some(step) },
+    ))
+}
+
+/// Runs a gated forkchoiceUpdated: the worker's prompt goes to the caller, and its word back.
+/// Gives the answer, or `None` once the caller has gone. Dropping `answer` then abandons the job
+/// if it was not sent.
+async fn relay_gate(
+    answer: impl Future<Output = pb::ForkchoiceUpdatedResponse>,
+    prompt: GatePrompt,
+    inbound: &mut GatedInbound,
+    frames: &GatedFrames,
+    link: &Link,
+) -> Option<pb::ForkchoiceUpdatedResponse> {
+    tokio::pin!(answer);
+    let prompted = tokio::select! {
+        answer = &mut answer => return Some(answer),
+        () = frames.closed() => return None,
+        prompted = prompt.prompted() => prompted,
+    };
+    if let Some(mut ask) = prompted {
+        let ready = gated_body(GatedReply::Ready(pb::GatedSendReady {}));
+        let go =
+            frames.send(ready).await.is_ok() && read_word(&mut ask, inbound.body(), link).await;
+        ask.answer(go);
+    }
+    tokio::select! {
+        answer = &mut answer => Some(answer),
+        () = frames.closed() => None,
+    }
+}
+
+/// The caller's word on a gated stream, as [`Guarded::body`] reads it.
+type GatedWord = Result<Option<Accepted<pb::ForkchoiceUpdatedGatedRequestBody>>, ContractError>;
+
+/// Reads the caller's word on `ask`'s prompt until the worker gives up on it. True only on
+/// "go". Once the worker has given up, it is "stop", whether or not a word comes.
+async fn read_word(ask: &mut GateAsk, word: impl Future<Output = GatedWord>, link: &Link) -> bool {
+    tokio::select! {
+        word = word => is_go(word, link),
+        () = ask.given_up() => false,
+    }
+}
+
+/// Whether the caller's word on a gated stream is "go". Anything else is "stop": a closed
+/// stream, a broken one, or a body that is neither (a contract violation, recorded).
+fn is_go(word: GatedWord, link: &Link) -> bool {
+    match word.ok().flatten().and_then(|word| word.body.step) {
+        Some(GatedStep::Go(_)) => true,
+        Some(GatedStep::Stop(_)) | None => false,
+        Some(GatedStep::Request(_)) => {
+            link.record(&ContractError::violation(
+                "a gated forkchoiceUpdated sent a second request",
+            ));
+            false
+        }
+    }
 }
 
 #[tonic::async_trait]
@@ -166,59 +339,71 @@ impl EngineService for EngineServer {
     ) -> Result<Response<pb::ForkchoiceUpdatedResponse>, Status> {
         self.admit(&request)?;
         let caller = request.extensions().get::<CallerDeadline>().copied();
-        let req = request.into_inner();
-        let version = req
-            .payload_attributes
-            .as_ref()
-            .map(|attrs| attrs.version)
-            .unwrap_or(pb::EngineMethodVersion::GloasAmsterdam as i32);
-        let prepared = (|| {
-            let method = forkchoice_method(version)?;
-            if let Some(attrs) = &req.payload_attributes {
-                require_json(attrs.encoding)?;
-            }
-            let params = forkchoice_params(method, &req)
-                .map_err(|_| contract("forkchoice params are malformed"))?;
-            Ok((method, params))
-        })();
-        let (method, params) = match prepared {
-            Ok(prepared) => prepared,
-            Err(status) => return Err(self.refuse(req.seq, status).await),
-        };
-        let timeout = timeout_of(
-            req.timeout_ms,
-            spec_timeout(method),
-            self.forkchoice_max_wait,
+        let job = self.forkchoice_job(request.get_ref()).await?;
+        Ok(Response::new(
+            self.forkchoice_answer(job, caller, None).await,
+        ))
+    }
+
+    type ForkchoiceUpdatedGatedStream =
+        ReceiverStream<Result<pb::ForkchoiceUpdatedGatedResponse, Status>>;
+
+    /// The caller's hello and request are read before anything is sent. A request refused
+    /// before the queue fails the call, as for `ForkchoiceUpdated`. Then this server's hello
+    /// goes out, and the job is queued with a [`Gate`]. The stream ends at the caller's deadline
+    /// at the latest ([`CallEnds`]). The method ACL must allow this path for cl-chain, whose
+    /// forkchoiceUpdated sender calls nothing else (see the module docs).
+    async fn forkchoice_updated_gated(
+        &self,
+        request: Request<Streaming<pb::ForkchoiceUpdatedGatedRequest>>,
+    ) -> Result<Response<Self::ForkchoiceUpdatedGatedStream>, Status> {
+        self.admit(&request)?;
+        let caller = request.extensions().get::<CallerDeadline>().copied();
+        let ends = request.extensions().get::<CallEnds>().map_or_else(
+            || Instant::now() + self.forkchoice_max_wait,
+            |CallEnds(at)| *at,
         );
-        let send_by = caller.map(|CallerDeadline(at)| forkchoice_send_by(at, timeout));
-        match self
-            .queue
-            .call_by(req.seq, method, params, timeout, send_by)
-            .await
-        {
-            Ok(result) => {
-                // `payloadId` is `DATA|null`, 8 bytes (paris.md): anything else is malformed.
-                let decoded = result
-                    .get("payloadStatus")
-                    .and_then(payload_status)
-                    .zip(data_or_null(result.get("payloadId"), PAYLOAD_ID_BYTES));
-                let (status, payload_id) = decoded.unzip();
-                Ok(Response::new(pb::ForkchoiceUpdatedResponse {
-                    seq: req.seq,
-                    error: status
-                        .is_none()
-                        .then(|| failure_error(CallError::BadResponse)),
-                    status,
-                    payload_id: payload_id.unwrap_or_default(),
-                }))
+        let inbound = Inbound::new(request.into_inner());
+        let mut inbound = self.link.open(inbound).await.map_err(|e| e.to_status())?;
+        let req = match inbound.body().await {
+            Ok(Some(Accepted {
+                body:
+                    pb::ForkchoiceUpdatedGatedRequestBody {
+                        step: Some(GatedStep::Request(req)),
+                    },
+                ..
+            })) => req,
+            Ok(_) => {
+                let err =
+                    ContractError::violation("a gated forkchoiceUpdated opens without its request");
+                return Err(self.link.fail(&err));
             }
-            Err(err) => Ok(Response::new(pb::ForkchoiceUpdatedResponse {
-                seq: req.seq,
-                status: None,
-                payload_id: Vec::new(),
-                error: Some(failure_error(err)),
-            })),
-        }
+            Err(err) => return Err(err.to_status()),
+        };
+        let hello = match stream_hello(&self.link.local()) {
+            Ok((_, hello)) => hello,
+            Err(err) => return Err(self.refuse(req.seq, self.link.fail(&err)).await),
+        };
+        let job = self.forkchoice_job(&req).await?;
+        let (frames, rx) = mpsc::channel(2);
+        let _ = frames.try_send(Ok(pb::ForkchoiceUpdatedGatedResponse::hello(hello)));
+        let server = self.clone();
+        ipc::spawn_in_span(async move {
+            let (gate, prompt) = queue::gate();
+            let answer = server.forkchoice_answer(job, caller, Some(gate));
+            let relayed = relay_gate(answer, prompt, &mut inbound, &frames, &server.link);
+            match tokio::time::timeout_at(ends, relayed).await {
+                Ok(Some(answer)) => {
+                    let _ = frames.send(gated_body(GatedReply::Response(answer))).await;
+                }
+                Ok(None) => {}
+                // As the request deadline of a unary call ends it ([`DeadlineLayer`]).
+                Err(_) => {
+                    let _ = frames.send(Err(Status::cancelled("Timeout expired"))).await;
+                }
+            }
+        });
+        Ok(Response::new(ReceiverStream::new(rx)))
     }
 
     async fn get_payload(
@@ -340,27 +525,35 @@ impl EngineService for EngineServer {
     }
 }
 
-/// The path of `ForkchoiceUpdated`, the one method with a request deadline of its own
-/// ([`Limits::forkchoice_updated_timeout`]).
-const FORKCHOICE_UPDATED_PATH: &str = "/ethswarm.engine.v1.EngineService/ForkchoiceUpdated";
+/// The paths of `ForkchoiceUpdated` and `ForkchoiceUpdatedGated`, the methods with a request
+/// deadline of their own ([`Limits::forkchoice_updated_timeout`]).
+const FORKCHOICE_UPDATED_PATHS: [&str; 2] = [
+    "/ethswarm.engine.v1.EngineService/ForkchoiceUpdated",
+    "/ethswarm.engine.v1.EngineService/ForkchoiceUpdatedGated",
+];
 
 /// forkchoiceUpdated's request deadline by default ([`Limits::forkchoice_updated_timeout`]):
 /// 12 s. The EL is given 8 s ([`FORKCHOICE_UPDATED_TIMEOUT`]). cl-chain waits 10 s for the
 /// answer (its `FCU_CALL_TIMEOUT`) and sends that wait as `grpc-timeout`. tonic then ends the
 /// call 10 s after this server reads it. A queued call is sent only if its EL wait and
 /// [`RESPONSE_MARGIN`] fit inside the header. So it ends by about 9.5 s, unless this server is
-/// stuck. 12 s bounds only a caller that sends no header.
+/// stuck. A caller's deadline here is the shorter of its `grpc-timeout` and these 12 s. So 12 s
+/// ends a call only when its caller sends no header, or a longer one.
 pub const FORKCHOICE_UPDATED_REQUEST_TIMEOUT: Duration = Duration::from_secs(12);
 
-/// What a queued forkchoiceUpdated with a caller deadline keeps free after its whole EL wait: the
-/// trip back to the caller, and the caller's clock having started its wait before this server
-/// read the `grpc-timeout`. Public so that cl-chain's tests can pin it inside its sender's wait.
+/// What a queued forkchoiceUpdated with a caller deadline keeps free after its whole EL wait. It
+/// covers the trip back to the caller. It also covers the caller's clock: the caller started its
+/// wait before this server read the `grpc-timeout`. Public so that cl-chain's tests can pin it
+/// inside its sender's wait.
 pub const RESPONSE_MARGIN: Duration = Duration::from_millis(500);
 
-/// The last moment a forkchoiceUpdated may be sent for a caller that waits until `caller`: its
+// A gated call's wait for its caller's word stays well inside the margin.
+const _: () = assert!(GATE_REPLY_TIMEOUT.as_millis() * 2 <= RESPONSE_MARGIN.as_millis());
+
+/// The last moment a forkchoiceUpdated may be sent for a caller that waits until `caller`. Its
 /// EL wait `timeout` and [`RESPONSE_MARGIN`] still fit before then. Already past (saturating) if
-/// they never fit. Only forkchoiceUpdated has one: cl-chain's newPayload wait is its 6 s EL wait,
-/// so no queue wait would fit, and a newPayload that times out is `NotVerified`, never `Valid`.
+/// they never fit. Only forkchoiceUpdated has one. cl-chain's newPayload wait is its 6 s EL wait,
+/// so no queue wait would fit. And a newPayload that times out is `NotVerified`, never `Valid`.
 fn forkchoice_send_by(caller: Instant, timeout: Duration) -> Instant {
     caller
         .checked_sub(timeout.saturating_add(RESPONSE_MARGIN))
@@ -380,15 +573,17 @@ pub struct Limits {
     pub max_requests_per_connection: u32,
     /// One request, from its headers through reading its body to the response, of every method
     /// but forkchoiceUpdated ([`Limits::forkchoice_updated_timeout`]). A queued engine call can
-    /// take up to twice its own timeout (queue wait, then the EL's response; see
-    /// [`crate::queue`]), so a request cut off here may still reach the EL: the caller must treat
-    /// it as possibly applied. The exception is a forkchoiceUpdated with a caller `grpc-timeout`:
-    /// it is sent only while its answer can still reach that caller ([`RESPONSE_MARGIN`]).
+    /// take up to twice its own timeout: the queue wait, then the EL's response (see
+    /// [`crate::queue`]). So a request cut off here may still reach the EL. The caller must
+    /// treat it as possibly applied. A forkchoiceUpdated with a caller `grpc-timeout` is the
+    /// exception. It is sent only while its answer can still reach that caller
+    /// ([`RESPONSE_MARGIN`]).
     pub request_timeout: Duration,
     /// [`Limits::request_timeout`] for forkchoiceUpdated alone
-    /// ([`FORKCHOICE_UPDATED_REQUEST_TIMEOUT`]). It ends the call of a caller that sends no
-    /// `grpc-timeout`; a longer header is capped at it. The other methods keep the shared
-    /// deadline, so a request of theirs is not held longer.
+    /// ([`FORKCHOICE_UPDATED_REQUEST_TIMEOUT`]). A caller's deadline is the shorter of its
+    /// `grpc-timeout` and this. So this ends a call whose caller sends no header, or a longer
+    /// one. The other methods keep the shared deadline, so a request of theirs is not held
+    /// longer.
     pub forkchoice_updated_timeout: Duration,
     /// A connection that sends nothing for this long is closed.
     pub idle_timeout: Duration,
@@ -404,7 +599,7 @@ impl Limits {
     /// The request deadline of the method at `path`: [`Limits::forkchoice_updated_timeout`] for
     /// forkchoiceUpdated, [`Limits::request_timeout`] for every other path.
     fn request_deadline(&self, path: &str) -> Duration {
-        if path == FORKCHOICE_UPDATED_PATH {
+        if FORKCHOICE_UPDATED_PATHS.contains(&path) {
             self.forkchoice_updated_timeout
         } else {
             self.request_timeout
@@ -507,6 +702,9 @@ where
         if let Some(caller) = caller {
             request.extensions_mut().insert(CallerDeadline(caller));
         }
+        request
+            .extensions_mut()
+            .insert(CallEnds(caller.unwrap_or(deadline)));
         let call = self.inner.call(request);
         Box::pin(async move {
             match tokio::time::timeout_at(deadline, call).await {
@@ -522,10 +720,16 @@ where
 #[derive(Clone, Copy, Debug)]
 struct CallerDeadline(Instant);
 
-/// A `grpc-timeout` value in the gRPC over HTTP/2 form: 1 to 8 ASCII digits, then one unit, `H`,
-/// `M`, `S`, `m`, `u` or `n`. Anything else is no timeout. tonic's server reads it the same way,
-/// except that `u64::from_str` also takes a leading `+`. Such a value gives no caller deadline
-/// here, and tonic's own timeout still bounds the call.
+/// When a call ends: its [`CallerDeadline`], else its method's request deadline. [`DeadlineLayer`]
+/// ends a call when the handler has answered. A stream goes on after that, so its handler ends
+/// it here itself.
+#[derive(Clone, Copy, Debug)]
+struct CallEnds(Instant);
+
+/// A `grpc-timeout` value in the gRPC over HTTP/2 form. It is 1 to 8 ASCII digits, then one
+/// unit: `H`, `M`, `S`, `m`, `u` or `n`. Anything else is no timeout. tonic's server reads it
+/// the same way, except that `u64::from_str` also takes a leading `+`. Such a value gives no
+/// caller deadline here, and tonic's own timeout still bounds the call.
 fn grpc_timeout(value: &[u8]) -> Option<Duration> {
     let (&unit, digits) = value.split_last()?;
     if !(1..=8).contains(&digits.len()) || !digits.iter().all(u8::is_ascii_digit) {
@@ -1262,9 +1466,9 @@ mod tests {
         assert_eq!(timeout_of(u32::MAX, spec, Duration::from_secs(1)), spec);
     }
 
-    /// A caller's `grpc-timeout` parses by tonic's server rules, up to 8 digits and one of the six
-    /// units, except for a sign. Anything else (9 digits, no unit, a sign, a fraction, a space) is
-    /// no timeout.
+    /// A caller's `grpc-timeout` parses by tonic's server rules, except for a sign. It is up to 8
+    /// digits and one of the six units. Anything else (9 digits, no unit, a sign, a fraction, a
+    /// space) is no timeout.
     #[test]
     fn a_grpc_timeout_is_read_by_tonics_rules_except_a_sign() {
         for (value, want) in [
@@ -1407,5 +1611,18 @@ mod tests {
             let value = serde_json::json!({"status": "INVALID", "latestValidHash": hash});
             assert!(payload_status(&value).is_none(), "{hash}");
         }
+    }
+
+    /// The worker gives up on the caller's word at its bound, and no word has come. The relay
+    /// then reports "stop".
+    #[tokio::test(start_paused = true)]
+    async fn the_relay_reports_stop_once_the_worker_gives_up_on_the_word() {
+        let (gate, prompt) = queue::gate();
+        let worker = tokio::spawn(gate.ask());
+        let mut ask = prompt.prompted().await.expect("the worker asks");
+        let link = ipc::testkit::fixture::v1_link();
+        let word = read_word(&mut ask, std::future::pending(), &link).await;
+        assert!(!word, "the relay reported go once the worker had given up");
+        assert!(!worker.await.unwrap());
     }
 }

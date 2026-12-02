@@ -2,6 +2,8 @@ syntax = "proto3";
 
 package ethswarm.engine.v1;
 
+import "ethswarm/common/v1/envelope.proto";
+
 // Served by cl-engine; called ONLY by cl-chain.
 //
 // cl-engine is an ordered, stateless Engine API adapter (execution-apis/src/engine/*.md):
@@ -10,6 +12,9 @@ package ethswarm.engine.v1;
 //  - Calls are executed in the order received, one at a time per EL, so forkchoiceUpdated never
 //    overtakes an earlier newPayload. cl-chain owns optimistic status and fcU ordering; cl-engine keeps
 //    no fork-choice or optimistic state.
+//  - ForkchoiceUpdatedGated is the one stream. Its send to the EL waits for the caller's word. A
+//    caller that stops itself before it says go also stops the send of a call queued here. A call
+//    it said go to can still reach the EL after that. ForkchoiceUpdated itself is not gated.
 //  - Method version is chosen by the caller via EngineMethodVersion and must match the fork of the payload's
 //    timestamp; the EL answers -38005 "Unsupported fork" otherwise (surfaced as ENGINE_ERROR_UNSUPPORTED_FORK).
 //
@@ -169,6 +174,64 @@ message ExchangeCapabilitiesResponse {
   EngineError error = 2;
 }
 
+// ForkchoiceUpdatedGated: one forkchoiceUpdated whose send to the EL waits for the caller's word.
+// Each direction opens with one hello frame, then sends only body frames (proto/README.md).
+//  - The client sends its hello and a body with `request` at once. cl-engine reads both before it
+//    sends its own hello.
+//  - cl-engine queues the request as ForkchoiceUpdated does: same seq order, request deadline,
+//    grpc-timeout and send-by.
+//  - When its worker is about to send the call to the EL, cl-engine sends a body with `ready`.
+//    The client answers with one body: `go` or `stop`.
+//  - cl-engine sends the call only on `go`. On `stop`, a closed stream, or no answer within
+//    250 ms, it does not send it. The call is then answered with EngineError TIMEOUT, unsent.
+//    The queue moves on in seq order, as for a call answered unsent at its send-by.
+//  - cl-engine ends the stream with one body with `response`. A response that came without
+//    `ready` is for a call that was not sent.
+//  - One call per stream: the stream binds the answer to its request, as a unary call does. So it
+//    carries no request fence.
+message ForkchoiceUpdatedGatedRequest {
+  oneof frame {
+    ethswarm.common.v1.Hello hello = 1;
+    ForkchoiceUpdatedGatedRequestBody body = 2;
+  }
+}
+
+message ForkchoiceUpdatedGatedRequestBody {
+  oneof step {
+    // The first body: the call, as ForkchoiceUpdated takes it.
+    ForkchoiceUpdatedRequest request = 1;
+    // The answer to `ready`: send the call to the EL now.
+    GatedSendGo go = 2;
+    // The answer to `ready`: do not send the call.
+    GatedSendStop stop = 3;
+  }
+}
+
+// Send the gated call to the EL now.
+message GatedSendGo {}
+
+// Do not send the gated call.
+message GatedSendStop {}
+
+message ForkchoiceUpdatedGatedResponse {
+  oneof frame {
+    ethswarm.common.v1.Hello hello = 1;
+    ForkchoiceUpdatedGatedResponseBody body = 2;
+  }
+}
+
+message ForkchoiceUpdatedGatedResponseBody {
+  oneof step {
+    // cl-engine's worker is about to send the call to the EL. Answer `go` or `stop`.
+    GatedSendReady ready = 1;
+    // The last body: the answer, as ForkchoiceUpdated gives it.
+    ForkchoiceUpdatedResponse response = 2;
+  }
+}
+
+// cl-engine is about to send the gated call.
+message GatedSendReady {}
+
 // Milestones: M1 = NewPayload (V5, Gloas), ForkchoiceUpdated (V4) WITHOUT payload_attributes, and
 // ExchangeCapabilities. GetPayload, GetBlobs and fcU payload_attributes (block building) are M3.
 service EngineService {
@@ -182,4 +245,9 @@ service EngineService {
   rpc GetBlobs(GetBlobsRequest) returns (GetBlobsResponse);
   // M1.
   rpc ExchangeCapabilities(ExchangeCapabilitiesRequest) returns (ExchangeCapabilitiesResponse);
+  // engine_forkchoiceUpdatedV4, payload_attributes unset, sent to the EL only on the caller's go
+  // (see ForkchoiceUpdatedGatedRequest). cl-chain's forkchoiceUpdated sender uses it, and no other
+  // method. So cl-engine's method ACL must allow this path for cl-chain. Without it, each of
+  // those calls is refused with PERMISSION_DENIED, and forkchoiceUpdated fails closed.
+  rpc ForkchoiceUpdatedGated(stream ForkchoiceUpdatedGatedRequest) returns (stream ForkchoiceUpdatedGatedResponse);
 }

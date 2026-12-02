@@ -12,7 +12,7 @@
 //! decrease is a contract violation; receivers never reorder.
 
 use ethswarm_proto::common::Hello;
-use ethswarm_proto::{chain, discv5, p2p, store, verify};
+use ethswarm_proto::{chain, discv5, engine, p2p, store, verify};
 use tokio_stream::{Stream, StreamExt};
 use tonic::Status;
 
@@ -96,6 +96,7 @@ use chain::{
     validate_request, validate_response, watch_publish_response, watch_subscriptions_response,
 };
 use discv5::{find_peers_response, watch_peers_response};
+use engine::{forkchoice_updated_gated_request, forkchoice_updated_gated_response};
 use p2p::{
     request_blocks_by_range_response, request_blocks_by_root_response,
     request_data_columns_by_range_response, request_data_columns_by_root_response,
@@ -153,6 +154,10 @@ framed!(p2p:
 framed!(discv5:
     WatchPeersResponse / watch_peers_response / WatchPeersResponseBody,
     FindPeersResponse / find_peers_response / FindPeersResponseBody,
+);
+framed!(engine:
+    ForkchoiceUpdatedGatedRequest / forkchoice_updated_gated_request / ForkchoiceUpdatedGatedRequestBody,
+    ForkchoiceUpdatedGatedResponse / forkchoice_updated_gated_response / ForkchoiceUpdatedGatedResponseBody,
 );
 framed!(verify:
     VerifyBlsRequest / verify_bls_request / VerifyBlsRequestBody,
