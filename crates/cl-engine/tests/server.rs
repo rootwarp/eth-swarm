@@ -818,11 +818,13 @@ fn forkchoice_valid() -> serde_json::Value {
     serde_json::json!({"payloadStatus": status, "payloadId": null})
 }
 
-/// A caller's `grpc-timeout` longer than the method's request deadline does not extend it. The
-/// call is cut off (`CANCELLED`) at the method's deadline, not at the caller's. For
-/// forkchoiceUpdated that is its own deadline, not the shared one; every other method keeps the
-/// shared one. A late EL answer shows it on newPayload. On forkchoiceUpdated a body that never
-/// finishes shows it. A read call whose EL wait cannot fit that deadline is never sent
+/// A caller's `grpc-timeout` longer than the method's request deadline does not extend it. A body
+/// that never finishes is cut off (`CANCELLED`) at the method's deadline, not at the caller's.
+/// For forkchoiceUpdated that is its own deadline, not the shared one; newPayload keeps the
+/// shared one. The caller's wait counts only up to that deadline for the send-by too. So a
+/// whole newPayload with the same header is answered `TIMEOUT` at once and never sent: its 6 s
+/// EL wait cannot fit 300 ms. On forkchoiceUpdated, the same cap is shown with a call held in
+/// the queue
 /// ([`a_grpc_timeout_past_the_request_deadline_is_capped_there_for_the_send_by`]).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_longer_grpc_timeout_is_capped_at_the_method_deadline() {
@@ -834,17 +836,65 @@ async fn a_longer_grpc_timeout_is_capped_at_the_method_deadline() {
         ..Limits::default()
     };
     let running = start(acl(me(), &[NEW_PAYLOAD, FORKCHOICE]), limits).await;
-    running
-        .mock
-        .set_method_delay(NEW_PAYLOAD_V5, LATE_EL_ANSWER);
     let caller = Duration::from_secs(30);
     let mut client = EngineServiceClient::new(channel(&running.path).await);
+
+    for (method, deadline, before) in [
+        (FORKCHOICE, own, LATE_EL_ANSWER),
+        (NEW_PAYLOAD, shared, own),
+    ] {
+        let started = std::time::Instant::now();
+        let (cut, _open) =
+            raw_request(&running.path, method, Some("30S"), unfinished_body(), true).await;
+        let elapsed = started.elapsed();
+        assert_eq!(cut.status, http::StatusCode::OK, "{method}");
+        assert_eq!(cut.grpc_status.as_deref(), Some("1"), "{method}: CANCELLED");
+        assert!(
+            elapsed >= deadline && elapsed < before,
+            "{method}: {elapsed:?}"
+        );
+    }
+
+    // Neither call reached the queue, so the newPayload takes seq 1.
+    let mut request = tonic::Request::new(new_payload(1, br#"[{"blockNumber":"0x2"}]"#.to_vec()));
+    request.set_timeout(caller);
+    let started = std::time::Instant::now();
+    let reply = client
+        .new_payload(request)
+        .await
+        .expect("cl-engine answers the newPayload")
+        .into_inner();
+    let elapsed = started.elapsed();
+    assert!(reply.status.is_none(), "{reply:?}");
+    assert_eq!(
+        reply.error.map(|error| error.kind),
+        Some(pb::EngineErrorKind::Timeout as i32)
+    );
+    assert!(elapsed < shared, "{elapsed:?}");
+    assert!(
+        sent(&running.mock).is_empty(),
+        "a newPayload whose EL wait cannot fit the capped wait went to the EL"
+    );
+}
+
+/// A caller's `grpc-timeout` shorter than the method's request deadline is honored: a newPayload
+/// whose body never finishes ends (`CANCELLED`) at the caller's timeout, well inside the 10 s
+/// request deadline. Sent raw, so the server's answer is what comes back, not tonic's client
+/// giving up at the same moment. A whole newPayload with that header is never sent: its 6 s EL
+/// wait cannot fit the caller's wait. It is answered `TIMEOUT` at once instead. So is a
+/// forkchoiceUpdated
+/// ([`a_forkchoice_updated_whose_caller_waits_less_than_the_el_wait_is_answered_at_once_unsent`]).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shorter_grpc_timeout_ends_the_call_before_the_method_deadline() {
+    let running = start(acl(me(), &[NEW_PAYLOAD]), Limits::default()).await;
+    let caller = Duration::from_millis(300);
+    let header = format!("{}m", caller.as_millis());
 
     let started = std::time::Instant::now();
     let (cut, _open) = raw_request(
         &running.path,
-        FORKCHOICE,
-        Some("30S"),
+        NEW_PAYLOAD,
+        Some(&header),
         unfinished_body(),
         true,
     )
@@ -852,63 +902,26 @@ async fn a_longer_grpc_timeout_is_capped_at_the_method_deadline() {
     let elapsed = started.elapsed();
     assert_eq!(cut.status, http::StatusCode::OK);
     assert_eq!(cut.grpc_status.as_deref(), Some("1"), "CANCELLED");
-    assert!(elapsed >= own && elapsed < LATE_EL_ANSWER, "{elapsed:?}");
+    assert!(elapsed >= caller && elapsed < LATE_EL_ANSWER, "{elapsed:?}");
 
-    // The forkchoiceUpdated never reached the queue, so the newPayload takes seq 1.
-    let mut request = tonic::Request::new(new_payload(1, br#"[{"blockNumber":"0x2"}]"#.to_vec()));
-    request.set_timeout(caller);
+    let payload = grpc_message(&new_payload(1, br#"[{"blockNumber":"0x1"}]"#.to_vec()));
     let started = std::time::Instant::now();
-    let cut = client
-        .new_payload(request)
-        .await
-        .expect_err("newPayload ran past the shared request deadline");
+    let (answered, _) =
+        raw_request(&running.path, NEW_PAYLOAD, Some(&header), payload, false).await;
     let elapsed = started.elapsed();
-    assert_eq!(cut.code(), Code::Cancelled, "{cut:?}");
-    assert!(elapsed >= shared && elapsed < own, "{elapsed:?}");
-    assert_eq!(sent(&running.mock), [NEW_PAYLOAD_V5]);
-}
-
-/// A caller's `grpc-timeout` shorter than the method's request deadline is honored: the call
-/// ends (`CANCELLED`) at the caller's timeout, though the EL answers well inside the deadline, as
-/// the same call without the header shows. Sent raw, so the server's answer is what comes back,
-/// not tonic's client giving up at the same moment. This is shown on newPayload. A
-/// forkchoiceUpdated whose caller waits less than its EL wait is never sent. It is answered at
-/// once instead
-/// ([`a_forkchoice_updated_whose_caller_waits_less_than_the_el_wait_is_answered_at_once_unsent`]).
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_shorter_grpc_timeout_ends_the_call_before_the_method_deadline() {
-    let running = start(acl(me(), &[NEW_PAYLOAD]), Limits::default()).await;
-    running
-        .mock
-        .set_method_delay(NEW_PAYLOAD_V5, LATE_EL_ANSWER);
-    running.mock.push_result(payload_valid());
-    running.mock.push_result(payload_valid());
-    let payload = |seq| grpc_message(&new_payload(seq, br#"[{"blockNumber":"0x1"}]"#.to_vec()));
-
-    let started = std::time::Instant::now();
-    let (answered, _) = raw_request(&running.path, NEW_PAYLOAD, None, payload(1), false).await;
-    assert!(
-        started.elapsed() >= LATE_EL_ANSWER,
-        "{:?}",
-        started.elapsed()
-    );
     assert_eq!(answered.status, http::StatusCode::OK);
     assert_eq!(answered.grpc_status.as_deref(), Some("0"), "OK");
     let reply = pb::NewPayloadResponse::decode(&answered.body[5..]).unwrap();
-    assert!(reply.error.is_none(), "{:?}", reply.error);
+    assert!(reply.status.is_none(), "{reply:?}");
     assert_eq!(
-        reply.status.map(|status| status.status),
-        Some(pb::PayloadStatusKind::Valid as i32)
+        reply.error.map(|error| error.kind),
+        Some(pb::EngineErrorKind::Timeout as i32)
     );
-
-    let caller = Duration::from_millis(300);
-    let header = format!("{}m", caller.as_millis());
-    let started = std::time::Instant::now();
-    let (cut, _) = raw_request(&running.path, NEW_PAYLOAD, Some(&header), payload(2), false).await;
-    let elapsed = started.elapsed();
-    assert_eq!(cut.status, http::StatusCode::OK);
-    assert_eq!(cut.grpc_status.as_deref(), Some("1"), "CANCELLED");
-    assert!(elapsed >= caller && elapsed < LATE_EL_ANSWER, "{elapsed:?}");
+    assert!(elapsed < caller, "{elapsed:?}");
+    assert!(
+        sent(&running.mock).is_empty(),
+        "a newPayload whose answer could not reach its caller went to the EL"
+    );
 }
 
 /// `grpc-timeout` values that do not parse: no unit, a unit that is not one of `HMSmun`, more
@@ -1640,6 +1653,176 @@ async fn a_forkchoice_updated_is_sent_only_if_its_caller_waits_past_8_5_s() {
     assert_eq!(sent(&running.mock), [FORKCHOICE_UPDATED_V4]);
 }
 
+/// cl-chain's wait for a newPayload answer (its `NEW_PAYLOAD_CALL_TIMEOUT`), sent as the
+/// request's `grpc-timeout`.
+const NEW_PAYLOAD_SENDER_WAIT: Duration = Duration::from_secs(8);
+
+/// How long the EL takes to answer a newPayload sent just before its send-by: just under
+/// newPayloadV5's 6 s EL wait.
+const SLOW_VALID: Duration = Duration::from_millis(5900);
+
+/// A newPayload on its own connection to `path`, as cl-chain sends it. Its params are `[seq]`,
+/// so the EL sees its `seq`. Its `grpc-timeout` is `wait` when given. The task returns the
+/// answer and when it came.
+async fn timed_new_payload(
+    path: &Path,
+    seq: u64,
+    wait: Option<Duration>,
+) -> JoinHandle<(Result<pb::NewPayloadResponse, Status>, tokio::time::Instant)> {
+    let mut client = EngineServiceClient::new(channel(path).await);
+    let mut request = tonic::Request::new(new_payload(seq, format!("[{seq}]").into_bytes()));
+    if let Some(wait) = wait {
+        request.set_timeout(wait);
+    }
+    tokio::spawn(async move {
+        let answer = client
+            .new_payload(request)
+            .await
+            .map(tonic::Response::into_inner);
+        (answer, tokio::time::Instant::now())
+    })
+}
+
+/// The `seq` of each newPayload that reached the EL, from its params.
+fn new_payload_seqs(mock: &MockEl) -> Vec<Option<u64>> {
+    mock.seen()
+        .into_iter()
+        .filter(|seen| seen.method == NEW_PAYLOAD_V5)
+        .map(|seen| seen.seq)
+        .collect()
+}
+
+/// A newPayload whose caller waits 8 s may be sent for 1.5 s after it comes. That is 8 s less
+/// its 6 s EL wait and the 0.5 s margin. Behind a forkchoiceUpdated held for 1.4 s, it is sent.
+/// The EL takes 5.9 s, and its answer still comes back inside the caller's wait. Behind one held
+/// for 1.6 s, it is answered `TIMEOUT` at 1.5 s and never sent. The queue then moves on: the
+/// next newPayload is the one the EL sees.
+#[tokio::test(start_paused = true)]
+async fn a_new_payload_with_an_8_s_wait_is_sent_only_in_its_first_1_5_s() {
+    let _frozen = freeze();
+    let ms = Duration::from_millis;
+    let in_time = start(acl(me(), &[NEW_PAYLOAD, FORKCHOICE]), Limits::default()).await;
+    let too_late = start(acl(me(), &[NEW_PAYLOAD, FORKCHOICE]), Limits::default()).await;
+    in_time
+        .mock
+        .set_method_delay(FORKCHOICE_UPDATED_V4, ms(1400));
+    too_late
+        .mock
+        .set_method_delay(FORKCHOICE_UPDATED_V4, ms(1600));
+    for running in [&in_time, &too_late] {
+        running.mock.set_method_delay(NEW_PAYLOAD_V5, SLOW_VALID);
+        // The forkchoiceUpdated takes it. A newPayload with nothing pushed is answered VALID.
+        running.mock.push_result(forkchoice_valid());
+    }
+
+    let started = tokio::time::Instant::now();
+    let busy = [
+        queued_forkchoice_updated(&in_time.path, 1, None).await,
+        queued_forkchoice_updated(&too_late.path, 1, None).await,
+    ];
+    reached(&in_time.mock, FORKCHOICE_UPDATED_V4).await;
+    reached(&too_late.mock, FORKCHOICE_UPDATED_V4).await;
+    let sent_in_time = timed_new_payload(&in_time.path, 2, Some(NEW_PAYLOAD_SENDER_WAIT)).await;
+    let unsent = timed_new_payload(&too_late.path, 2, Some(NEW_PAYLOAD_SENDER_WAIT)).await;
+    queued(&in_time, 1).await;
+    queued(&too_late, 1).await;
+
+    tokio::time::advance(ms(1400)).await;
+    reached(&in_time.mock, NEW_PAYLOAD_V5).await;
+    assert!(!unsent.is_finished(), "answered before its send-by");
+
+    tokio::time::advance(ms(100)).await;
+    let (answer, at) = finished(unsent, "not answered at 1.5 s behind a 1.6 s hold").await;
+    let reply = answer.expect("cl-engine answers the held newPayload");
+    assert!(reply.status.is_none(), "{reply:?}");
+    assert_eq!(
+        reply.error.map(|error| error.kind),
+        Some(pb::EngineErrorKind::Timeout as i32)
+    );
+    assert_eq!(at - started, ms(1500));
+
+    tokio::time::advance(ms(100)).await;
+    for busy in busy {
+        let (answer, _) = finished(busy, "the forkchoiceUpdated ahead was not answered").await;
+        answer.expect("the forkchoiceUpdated ahead is answered");
+    }
+    // The queue has moved past seq 2: the next newPayload goes out at once.
+    let next = timed_new_payload(&too_late.path, 3, None).await;
+    reached(&too_late.mock, NEW_PAYLOAD_V5).await;
+    assert_eq!(
+        new_payload_seqs(&too_late.mock),
+        [Some(3)],
+        "the newPayload behind a 1.6 s hold went to the EL"
+    );
+
+    tokio::time::advance(SLOW_VALID - ms(200)).await;
+    let (answer, at) = finished(sent_in_time, "not answered after a 1.4 s hold").await;
+    let reply = answer.expect("the EL's answer reaches the caller");
+    assert!(reply.error.is_none(), "{:?}", reply.error);
+    assert_eq!(
+        reply.status.map(|status| status.status),
+        Some(pb::PayloadStatusKind::Valid as i32)
+    );
+    assert_eq!(at - started, ms(1400) + SLOW_VALID);
+    assert!(at - started < NEW_PAYLOAD_SENDER_WAIT, "{:?}", at - started);
+    assert_eq!(new_payload_seqs(&in_time.mock), [Some(2)]);
+    next.abort();
+}
+
+/// The tie. A newPayload whose caller waits 8 s is queued behind a forkchoiceUpdated that the
+/// EL holds for exactly 1.5 s, the newPayload's send-by. The worker is free at 1.5 s, and the
+/// send-by is over then. So the newPayload is answered `TIMEOUT` at 1.5 s and never sent. The
+/// queue moves on: the next newPayload is the one the EL sees.
+///
+/// Three checks meet at this moment, and this test sees only that all of them hold. The worker
+/// checks the send-by before it starts the job and again right before it claims it
+/// (`now < send_by`). The caller's side gives the job up at the send-by on its own timer. So
+/// this test would still pass if the check before the claim were `now <= send_by`. The queue's
+/// unit test `a_job_ready_to_send_exactly_at_its_send_by_is_not_sent` pins that check alone.
+#[tokio::test(start_paused = true)]
+async fn a_new_payload_whose_send_by_comes_as_the_call_ahead_ends_is_not_sent() {
+    let _frozen = freeze();
+    let ms = Duration::from_millis;
+    // 8 s less the 6 s EL wait and the 0.5 s margin.
+    let send_by = ms(1500);
+    let running = start(acl(me(), &[NEW_PAYLOAD, FORKCHOICE]), Limits::default()).await;
+    running
+        .mock
+        .set_method_delay(FORKCHOICE_UPDATED_V4, send_by);
+    running.mock.push_result(forkchoice_valid());
+
+    let started = tokio::time::Instant::now();
+    let busy = queued_forkchoice_updated(&running.path, 1, None).await;
+    reached(&running.mock, FORKCHOICE_UPDATED_V4).await;
+    let unsent = timed_new_payload(&running.path, 2, Some(NEW_PAYLOAD_SENDER_WAIT)).await;
+    queued(&running, 1).await;
+
+    tokio::time::advance(send_by - ms(1)).await;
+    assert!(!unsent.is_finished(), "answered before its send-by");
+    assert!(!busy.is_finished(), "the call ahead ended before 1.5 s");
+    tokio::time::advance(ms(1)).await;
+    let (answer, at) = finished(busy, "the forkchoiceUpdated ahead was not answered").await;
+    answer.expect("the forkchoiceUpdated ahead is answered");
+    assert_eq!(at - started, send_by, "the worker is free at the send-by");
+    let (answer, at) = finished(unsent, "not answered at its send-by").await;
+    let reply = answer.expect("cl-engine answers the newPayload");
+    assert!(reply.status.is_none(), "{reply:?}");
+    assert_eq!(
+        reply.error.map(|error| error.kind),
+        Some(pb::EngineErrorKind::Timeout as i32)
+    );
+    assert_eq!(at - started, send_by);
+
+    let next = timed_new_payload(&running.path, 3, None).await;
+    let (answer, _) = finished(next, "the next newPayload was not answered").await;
+    answer.expect("the next newPayload is answered");
+    assert_eq!(
+        new_payload_seqs(&running.mock),
+        [Some(3)],
+        "the newPayload whose send-by had come went to the EL"
+    );
+}
+
 const FORKCHOICE_GATED: &str = "/ethswarm.engine.v1.EngineService/ForkchoiceUpdatedGated";
 
 /// The caller's side of a `ForkchoiceUpdatedGated` stream, past cl-engine's hello.
@@ -2045,4 +2228,34 @@ async fn a_gated_forkchoice_updated_stream_ends_at_its_request_deadline() {
         Some(Code::Cancelled),
         "{end:?}"
     );
+}
+
+/// A gated forkchoiceUpdated whose caller sends a short `grpc-timeout` ends at that caller's
+/// deadline, not at the method's 12 s request deadline. The caller waits [`SHORT_GATED_WAIT`],
+/// so its send-by is 0.1 s after the prompt. It says nothing at the prompt. The clock then jumps
+/// past the reply bound and the caller's deadline at once. The worker has not read its timer
+/// yet, as with a slow scheduler. The stream ends `CANCELLED`, and the call never reaches the EL.
+#[tokio::test(start_paused = true)]
+async fn a_gated_forkchoice_updated_stream_ends_unsent_at_a_short_caller_deadline() {
+    let _frozen = freeze();
+    let limits = Limits::default();
+    assert!(SHORT_GATED_WAIT < limits.forkchoice_updated_timeout);
+    let running = start(acl(me(), &[FORKCHOICE, FORKCHOICE_GATED]), limits).await;
+    running.mock.push_result(forkchoice_valid());
+
+    let mut call = gated_forkchoice_updated(&running.path, 1, Some(SHORT_GATED_WAIT)).await;
+    call.ready().await;
+    tokio::time::advance(SHORT_GATED_WAIT).await;
+    let end = call.replies.message().await;
+
+    assert_eq!(
+        end.as_ref().map_err(Status::code).err(),
+        Some(Code::Cancelled),
+        "{end:?}"
+    );
+    assert!(
+        sent(&running.mock).is_empty(),
+        "sent past the caller's deadline"
+    );
+    only_the_next_call_reaches_the_el(&running, 2).await;
 }

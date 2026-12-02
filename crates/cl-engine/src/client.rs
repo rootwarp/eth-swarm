@@ -572,6 +572,7 @@ impl Session {
             self.restore(generation, sender);
             return Err(CallError::Timeout);
         }
+        // The EL's wait starts here, so it also covers building the JWT and the JSON body.
         let result =
             tokio::time::timeout(timeout, self.round_trip(&mut sender, method, params)).await;
         if self.generation() != generation {

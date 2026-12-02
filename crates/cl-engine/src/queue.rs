@@ -34,10 +34,14 @@
 //! call as possibly applied.
 //!
 //! Gated jobs ([`Queue::call_gated`]). The worker asks a gated job's caller right before the send,
-//! after any reconnect and the send-by and caller checks. It sends the job only if the caller
-//! says "go" within [`GATE_REPLY_TIMEOUT`], and only then claims it. Otherwise the job is answered
-//! [`CallError::Timeout`] unsent, and the queue moves on in `seq` order. So the caller makes the
-//! send decision itself, at the last moment.
+//! after any reconnect and the send-by and caller checks. It claims and sends the job only on a
+//! "go" read before [`GATE_REPLY_TIMEOUT`] has passed since the prompt. Otherwise the job is
+//! answered [`CallError::Timeout`] unsent, and the queue moves on in `seq` order. So the caller
+//! makes the send decision itself, at the last moment. The bound is a refusal rule, not a ceiling
+//! on wall time. A slow scheduler can make the worker wait longer. A caller that is prompted and
+//! stays open and silent holds the worker at least 250 ms. N such callers in a row cost at least
+//! N × 250 ms. Others cost less. A job past its send-by is skipped before the prompt. A caller
+//! whose side is gone ends the wait at once.
 //!
 //! Gaps. A `seq` that will never be called (its request was rejected before reaching the
 //! queue) should be given back with [`Queue::release`]; later jobs then run without waiting.
@@ -60,10 +64,14 @@ use tokio::time::Instant;
 /// Large enough for the ordering test's 100 calls with room to spare.
 pub const QUEUE_DEPTH: usize = 256;
 
-/// How long the worker waits for a gated job's caller to answer its prompt ([`Gate`]). No answer
-/// by then counts as "stop": the job is answered unsent. The bound is exact. A word the worker
-/// reads at it or later is too late, also one that came just before. The worker runs no other
-/// job meanwhile. So this bound is what one silent caller can cost the queue.
+/// The reply bound of a gated job's prompt ([`Gate`]). A word the worker reads this long after
+/// the prompt or later is too late, also one that came just before. Too late, or no word, counts
+/// as "stop": the job is answered unsent. The rule is exact. It is not a ceiling on wall time: a
+/// slow scheduler can make the worker wait longer than 250 ms. The worker runs no other job
+/// meanwhile. So for a caller that is prompted and stays open and silent, 250 ms is a floor on
+/// how long it holds the worker, not a ceiling. N such callers cost at least N × 250 ms. A job
+/// past its send-by is skipped before the prompt. A caller whose side is gone ends the wait at
+/// once.
 pub const GATE_REPLY_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// The worker's side of a gated job ([`Queue::call_gated`]).
@@ -85,7 +93,8 @@ pub fn gate() -> (Gate, GatePrompt) {
 
 impl Gate {
     /// Asks the caller. True only on its "go", read before [`GATE_REPLY_TIMEOUT`] has passed
-    /// since the prompt.
+    /// since the prompt. The wait itself can run past the bound if the worker runs late. A word
+    /// read then is refused.
     pub(crate) async fn ask(self) -> bool {
         let (ask, word) = oneshot::channel();
         let bound = Instant::now() + GATE_REPLY_TIMEOUT;
@@ -579,7 +588,8 @@ async fn dispatch_at(
     // included). Then nothing is sent. After the claim the caller can no longer abandon the
     // job. The response gets the full timeout from the send, and a failure after this point is
     // the caller's result. A gated job asks its caller first, and claims only on "go".
-    // The checks run again after the answer, which can come up to `GATE_REPLY_TIMEOUT` later.
+    // The checks run again after the answer. On a slow scheduler that can be more than
+    // `GATE_REPLY_TIMEOUT` after the prompt.
     let open = || !cancelled() && Instant::now() < send_by;
     session
         .call_claimed(method, params, send_by, timeout, || async move {
@@ -1115,6 +1125,39 @@ mod tests {
         assert!(
             !mock.seen().iter().any(|seen| seen.method == method),
             "sent after its send-by"
+        );
+    }
+
+    /// The tie at the claim. The worker starts the job before its send-by and is held right
+    /// before the claim. It goes on exactly at the send-by, with the connection ready. The
+    /// caller's side is not polled again until the worker has decided, so it has not given the
+    /// job up. Only the check right before the claim (`now < send_by`) is left. It refuses: the
+    /// job is answered `TIMEOUT` and never sent.
+    #[tokio::test(start_paused = true)]
+    async fn a_job_ready_to_send_exactly_at_its_send_by_is_not_sent() {
+        let _frozen = freeze();
+        let secret = test_secret([0x5a; 32]);
+        let mock = MockEl::start(secret.expose_secret(), required_methods()).await;
+        let queue = queue_on(&mock, secret).await;
+        let (reached, go) = queue.session().hold_before_ready();
+        let send_by = Instant::now() + Duration::from_millis(100);
+        let method = "engine_newPayloadV5";
+        let timeout = Duration::from_secs(6);
+        let call = queue.call_by(1, method, json!([1]), timeout, Some(send_by));
+        tokio::pin!(call);
+        assert!(poll_once(call.as_mut()).await.is_pending());
+        reached.notified().await;
+        // No await between the release and the clock's move: the worker has not run yet.
+        go.notify_one();
+        tokio::time::advance(Duration::from_millis(100)).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        let answered = call.await;
+        assert!(matches!(answered, Err(CallError::Timeout)), "{answered:?}");
+        assert!(
+            !mock.seen().iter().any(|seen| seen.method == method),
+            "sent at its send-by"
         );
     }
 }

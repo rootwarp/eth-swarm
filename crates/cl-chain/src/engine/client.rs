@@ -15,10 +15,11 @@
 //!   EL the spec's 8 s ([`FORKCHOICE_UPDATED_TIMEOUT`]) and answers by its end. It answers with
 //!   the EL's status, or `EngineError` `TIMEOUT`. The sender waits longer for that answer:
 //!   [`FCU_CALL_TIMEOUT`] (10 s). It sends that wait as the request's `grpc-timeout`. cl-engine
-//!   sends a queued call to the EL only while the EL's answer can still come back inside it.
-//!   Otherwise it answers `TIMEOUT` unsent (retried below; nothing reached the EL).
-//!   So an answer the EL gives, an `INVALID` included, reaches the caller and is not lost and
-//!   retried. Only a call still running at 10 s (a stuck cl-engine) is lost.
+//!   sends a queued call to the EL only while the EL's wait and a 0.5 s margin fit inside it.
+//!   Otherwise it answers `TIMEOUT` unsent (retried below; nothing reached the EL). So a call
+//!   sent in time has 0.5 s to spare for the trip back, an `INVALID` included. The margin is a
+//!   budget for transport and scheduling, not a bound on them. A call still running at 10 s is
+//!   lost: a stuck cl-engine, or a trip back slower than the margin.
 //! - **The gate.** Each call is a `ForkchoiceUpdatedGated` stream. cl-engine queues it as it
 //!   queues a `ForkchoiceUpdated`. Right before the send to the EL, cl-engine prompts: "ready".
 //!   The task answers under the slot's lock, the lock that [`ForkchoiceSink::halt`] takes. It
@@ -93,14 +94,9 @@ use tonic::{Code, Status};
 pub const BACKOFF_MIN: Duration = Duration::from_secs(1);
 /// The longest pause before a retry.
 pub const BACKOFF_MAX: Duration = Duration::from_secs(8);
-/// How long a connection to cl-engine, or one newPayload call on it, may take before it counts
-/// as lost in transport: the Engine API's wait for `engine_newPayloadV5`
-/// ([`NEW_PAYLOAD_V5_TIMEOUT`]), and no longer, so a stalled cl-engine holds the chain core's
-/// writer no longer than the EL may take
-/// ([`DEFAULT_ENGINE_TIMEOUT`](crate::core::DEFAULT_ENGINE_TIMEOUT)). It is under cl-engine's
-/// 10 s newPayload request deadline, so a newPayload answer that cl-engine gives later is lost to
-/// the caller: the call has no verdict. [`FcuSender`] connects within it too, but waits
-/// [`FCU_CALL_TIMEOUT`] for a forkchoiceUpdated answer.
+/// How long [`FcuSender`] may take to connect to cl-engine before the attempt counts as lost in
+/// transport. It then waits [`FCU_CALL_TIMEOUT`] for a forkchoiceUpdated answer.
+/// [`NewPayloadClient`] has one wait for both ([`NEW_PAYLOAD_CALL_TIMEOUT`]).
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(6);
 
 /// `engine_forkchoiceUpdated`'s timeout (execution-apis `paris.md`, kept by later forks): the
@@ -113,11 +109,12 @@ pub const FORKCHOICE_UPDATED_TIMEOUT: Duration = Duration::from_secs(8);
 /// send. After that the call counts as lost in transport. It is sent as the request's
 /// `grpc-timeout`. It is longer than cl-engine's wait for the EL ([`FORKCHOICE_UPDATED_TIMEOUT`]).
 /// cl-engine sends a queued call only while that wait, and a margin for the trip back, still
-/// end inside this one. Otherwise it answers `TIMEOUT` unsent. So cl-engine answers first: the
-/// EL's status, an `INVALID` included, or its own `TIMEOUT`. Only a call still running at 10 s
-/// is lost here, held by a stuck cl-engine. It is retried with the latest arguments, and the EL
-/// may still have applied it. With this header, tonic ends the call 10 s after cl-engine reads
-/// it. A call sent to the EL ends by about 9.5 s, unless cl-engine is stuck. cl-engine's caller
+/// end inside this one. Otherwise it answers `TIMEOUT` unsent. So a call sent in time has 0.5 s
+/// to spare for the trip back of cl-engine's answer: the EL's status, an `INVALID` included, or
+/// its own `TIMEOUT`. The margin is a budget for transport and scheduling, not a bound on them.
+/// A call still running at 10 s is lost here. It is retried with the latest arguments, and the
+/// EL may still have applied it. With this header, tonic ends the call 10 s after cl-engine
+/// reads it. cl-engine's EL wait for a call sent in time ends by about 9.5 s. cl-engine's caller
 /// deadline is the shorter of the caller's wait and its 12 s forkchoiceUpdated request deadline.
 /// Here that is this 10 s wait.
 pub const FCU_CALL_TIMEOUT: Duration = Duration::from_secs(10);
@@ -583,7 +580,7 @@ impl Task {
             words.try_send(frame).map_err(|_| Broken::Closed)?;
         }
         let mut call = tonic::Request::new(ReceiverStream::new(frames));
-        // cl-engine sends the call to the EL only while its answer can still come back in time.
+        // cl-engine sends the call only while the EL's wait and its margin fit in this header.
         call.set_timeout(FCU_CALL_TIMEOUT);
         let mut replies = client
             .forkchoice_updated_gated(call)
@@ -717,14 +714,25 @@ impl Drop for FcuSender {
 
 /// `engine_newPayloadV5`'s timeout (execution-apis `amsterdam.md`): the wait cl-engine gives
 /// the EL before it answers `EngineError` `TIMEOUT`. The request asks for no other
-/// (`timeout_ms` 0, which never shortens it), and [`NewPayloadClient`] waits [`CALL_TIMEOUT`],
-/// the same 6 s, for cl-engine's answer: cl-engine's `TIMEOUT` and the end of the client's wait
-/// can come together, and either is no verdict.
+/// (`timeout_ms` 0, which never shortens it). [`NewPayloadClient`] waits longer for cl-engine's
+/// answer ([`NEW_PAYLOAD_CALL_TIMEOUT`]).
 pub const NEW_PAYLOAD_V5_TIMEOUT: Duration = Duration::from_secs(6);
 
-// The client never gives up before cl-engine's wait for the EL is over. It gives up when it is
-// over: the two are equal (pinned by the client tests).
-const _: () = assert!(CALL_TIMEOUT.as_millis() >= NEW_PAYLOAD_V5_TIMEOUT.as_millis());
+/// How long [`NewPayloadClient`] waits for one newPayload call, from its start: the connection
+/// to cl-engine and cl-engine's answer together. The time left goes out as the request's
+/// `grpc-timeout`. cl-engine sends a queued call only while the EL's wait
+/// ([`NEW_PAYLOAD_V5_TIMEOUT`]) and a margin for the trip back fit inside it. Otherwise it
+/// answers `TIMEOUT` unsent. So a call sent in time has 0.5 s to spare for the trip back, an
+/// `INVALID` included. The margin is a budget for transport and scheduling, not a bound on
+/// them. 6 s for the EL and 0.5 s of margin leave 1.5 s of queue wait. The chain core waits as
+/// long ([`DEFAULT_ENGINE_TIMEOUT`](crate::core::DEFAULT_ENGINE_TIMEOUT)). With a stuck EL, an
+/// envelope that comes 6 s into its slot holds the core until 14 s for this wait alone. With
+/// the signature check before it, until about 18 s (see that constant).
+pub const NEW_PAYLOAD_CALL_TIMEOUT: Duration = Duration::from_secs(8);
+
+// The client gives up only after cl-engine's wait for the EL is over. tests/engine_verdict.rs
+// pins cl-engine's margin inside it too.
+const _: () = assert!(NEW_PAYLOAD_V5_TIMEOUT.as_millis() < NEW_PAYLOAD_CALL_TIMEOUT.as_millis());
 
 /// The largest JSON params body cl-chain builds or sends: engine.proto caps JSON `data` at
 /// 32 MiB (33554432 bytes).
@@ -837,12 +845,17 @@ impl NewPayloadMetrics {
 ///   one the [`FcuSender`] uses, once it has a connection. A failed call is
 ///   [`ElVerdict::NotVerified`]; calling again is the caller's choice.
 /// - **The wait.** `timeout_ms` is 0, so cl-engine gives the EL the spec's 6 s
-///   ([`NEW_PAYLOAD_V5_TIMEOUT`]) and answers `EngineError` `TIMEOUT` after it. The client gives
-///   cl-engine [`CALL_TIMEOUT`], the same 6 s, to connect and as much to answer; no answer by
-///   then is [`Reason::Timeout`]. Each of those waits is [`CALL_TIMEOUT`] on its own, so one
-///   call can take longer in all. The chain core bounds the whole call with one wait of its own
-///   ([`DEFAULT_ENGINE_TIMEOUT`](crate::core::DEFAULT_ENGINE_TIMEOUT) by default, the same 6 s),
-///   so a slow call holds its writer no longer than that wait.
+///   ([`NEW_PAYLOAD_V5_TIMEOUT`]) and answers `EngineError` `TIMEOUT` after it. The client takes
+///   one deadline at the start of a call, [`NEW_PAYLOAD_CALL_TIMEOUT`] (8 s) away. It covers the
+///   connection and cl-engine's answer. The time left goes out as the request's `grpc-timeout`.
+///   So time spent connecting comes off the header. cl-engine sends a queued call only while
+///   the EL's wait and a 0.5 s margin fit inside it. Otherwise it answers `TIMEOUT` unsent. No
+///   answer by the deadline is [`Reason::Timeout`]. The chain core bounds the whole call with
+///   one wait of its own: [`DEFAULT_ENGINE_TIMEOUT`](crate::core::DEFAULT_ENGINE_TIMEOUT) by
+///   default, the same 8 s.
+/// - **No halt.** newPayload has no gate. A call queued in cl-engine before the
+///   [`FcuSender`] halts still reaches the EL. That call is wasted, not a state change: the
+///   chain core refuses every verdict once it has halted that sender.
 /// - **Fail closed.** Only a status, read by [`verdict::map_proto`] for the envelope's
 ///   `block_hash`, gives a verdict. An `EngineError` (also beside a status), a failed call, an
 ///   answer for another `seq`, no status, a `VALID` whose `latestValidHash` is not the
@@ -917,16 +930,19 @@ impl NewPayloadClient {
         envelope: &ExecutionPayloadEnvelope<E>,
         bid: &ExecutionPayloadBid<E>,
     ) -> ElVerdict {
+        // One deadline for the connection and the answer.
+        let deadline = tokio::time::Instant::now() + NEW_PAYLOAD_CALL_TIMEOUT;
         let not_verified = ElVerdict::NotVerified;
         let block_hash = envelope.payload.block_hash;
         let Some(data) = new_payload_json(envelope, bid) else {
             return not_verified(Reason::Malformed);
         };
-        let Some(mut client) = self.connection().await else {
-            return not_verified(Reason::Connect);
+        let mut client = match self.connection(deadline).await {
+            Ok(client) => client,
+            Err(reason) => return not_verified(reason),
         };
         let seq = self.seq.next();
-        let request = pb::NewPayloadRequest {
+        let mut request = tonic::Request::new(pb::NewPayloadRequest {
             seq,
             params: Some(pb::VersionedData {
                 version: pb::EngineMethodVersion::GloasAmsterdam as i32,
@@ -934,19 +950,26 @@ impl NewPayloadClient {
                 data,
             }),
             timeout_ms: 0,
-        };
-        let response = match tokio::time::timeout(CALL_TIMEOUT, client.new_payload(request)).await {
-            Ok(Ok(response)) => response.into_inner(),
-            Ok(Err(status)) => {
-                if lost_in_transport(status.code()) {
-                    self.disconnect();
-                }
-                return not_verified(Reason::Rpc(status.code()));
-            }
-            Err(_) => {
+        });
+        // cl-engine sends the call only while the EL's wait and its margin fit in this header.
+        request.set_timeout(deadline.saturating_duration_since(tokio::time::Instant::now()));
+        let call = client.new_payload(request);
+        let response = tokio::select! {
+            // The deadline first: tonic's own timer for the header ends the call then too.
+            biased;
+            () = tokio::time::sleep_until(deadline) => {
                 self.disconnect();
                 return not_verified(Reason::Timeout);
             }
+            answer = call => match answer {
+                Ok(response) => response.into_inner(),
+                Err(status) => {
+                    if lost_in_transport(status.code()) {
+                        self.disconnect();
+                    }
+                    return not_verified(Reason::Rpc(status.code()));
+                }
+            },
         };
         if response.seq != seq {
             return not_verified(Reason::Malformed);
@@ -962,35 +985,42 @@ impl NewPayloadClient {
             })
     }
 
-    /// The open connection, or a new one. One call at a time opens it: a call that finds none
-    /// waits for the attempt under way, if any, and takes its outcome (its connection, or none
-    /// if it failed) rather than open one of its own. The wait ends with that attempt, so no
-    /// call's RPC runs under it.
-    async fn connection(&self) -> Option<EngineServiceClient<Channel>> {
+    /// The open connection, or a new one opened by `deadline`. One call at a time opens it: a
+    /// call that finds none waits for the attempt under way, if any, and takes its outcome (its
+    /// connection, or none if it failed) rather than open one of its own. The wait ends with that
+    /// attempt, so no call's RPC runs under it. It ends at `deadline` too ([`Reason::Timeout`]):
+    /// that attempt is bounded by its own call's deadline, not this one's. No connection is
+    /// [`Reason::Connect`].
+    async fn connection(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Result<EngineServiceClient<Channel>, Reason> {
         let failed_before = {
             let shared = self.lock();
             if let Some(open) = &shared.client {
-                return Some(open.clone());
+                return Ok(open.clone());
             }
             shared.failed
         };
-        let _opening = self.opening.lock().await;
+        let Ok(_opening) = tokio::time::timeout_at(deadline, self.opening.lock()).await else {
+            return Err(Reason::Timeout);
+        };
         {
             let shared = self.lock();
             if let Some(open) = &shared.client {
-                return Some(open.clone());
+                return Ok(open.clone());
             }
             if shared.failed != failed_before {
                 // The attempt this call waited for failed.
-                return None;
+                return Err(Reason::Connect);
             }
         }
         let connect = ipc::uds::connect_path(&self.socket, self.expected_uid);
-        match tokio::time::timeout(CALL_TIMEOUT, connect).await {
+        match tokio::time::timeout_at(deadline, connect).await {
             Ok(Ok(channel)) => {
                 let client = EngineServiceClient::new(channel);
                 self.lock().client = Some(client.clone());
-                Some(client)
+                Ok(client)
             }
             failed => {
                 self.lock().failed += 1;
@@ -1003,7 +1033,7 @@ impl NewPayloadClient {
                     error,
                     "newPayload: cl-engine did not accept"
                 );
-                None
+                Err(Reason::Connect)
             }
         }
     }

@@ -388,9 +388,151 @@ async fn no_answer_in_time_is_ignored_and_records_nothing() {
     assert_eq!(late.new_payloads(), vec![hash(0x63)]);
 }
 
-/// The engine wait of a core that keeps the default, as a number: 6 s, the Engine API's wait
-/// for `engine_newPayloadV5`.
-const DEFAULT_WAIT: Duration = Duration::from_secs(6);
+/// How long the EL holds the newPayload that keeps cl-engine busy below: past the 1.5 s that
+/// the core's newPayload may wait in cl-engine's queue.
+const BUSY_EL: Duration = Duration::from_secs(3);
+
+/// cl-engine is busy with a newPayload that the EL holds for [`BUSY_EL`]. The core's newPayload
+/// for an envelope waits behind it. Its client waits 8 s, and the EL may take 6 s, so cl-engine
+/// may send it for 1.5 s only. Then cl-engine answers `TIMEOUT` unsent, before the call ahead is
+/// done. The envelope is IGNORE: it is not imported, records nothing and changes nothing, and
+/// the EL never saw it. Sent again once cl-engine is free, the same envelope imports.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unsent_timeout_from_a_busy_cl_engine_leaves_the_envelope_to_import_later() {
+    let el = El::start().await;
+    let f = fixture();
+    let (p, post) = payload_block(&f, 0x68, 1);
+    // Not committed: only its newPayload keeps cl-engine busy.
+    let (busy, busy_post) = payload_block(&f, 0x69, 2);
+    let Fixture { core, config, .. } = f;
+    let verify = FakeVerify::new(Answer::Valid);
+    let core = commit_all(ready(core, &el), &[&p], &verify).await;
+    let roots = [root(&p)];
+    let before = observe(&core, &roots);
+
+    el.answer(hash(0x69), Reply::Delay(BUSY_EL));
+    let busy_client = el.client();
+    let busy_envelope = envelope_of(&busy, &busy_post, &config);
+    let busy_call = tokio::spawn(async move {
+        busy_client
+            .new_payload(
+                &busy_envelope.message,
+                &busy_post.latest_execution_payload_bid,
+            )
+            .await
+    });
+    let wall = std::time::Instant::now();
+    while el.new_payloads().is_empty() {
+        assert!(
+            wall.elapsed() < WALL_LIMIT,
+            "the busy call never reached the EL"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let started = std::time::Instant::now();
+    let (outcome, core) = step(core, envelope(&config, &p, &post), &verify).await;
+    let took = started.elapsed();
+    assert!(matches!(outcome, Outcome::Ignored(_)), "{outcome:?}");
+    assert!(
+        took < BUSY_EL,
+        "answered only after the call ahead: {took:?}"
+    );
+    assert_eq!(
+        el.new_payloads(),
+        vec![hash(0x69)],
+        "the envelope's newPayload reached the EL"
+    );
+    let statuses = core.execution_statuses();
+    assert_eq!(statuses.status(&hash(0x68)), None);
+    assert!(!statuses.el_contradiction());
+    assert_eq!(observe(&core, &roots), before);
+
+    assert_eq!(busy_call.await.unwrap(), ElVerdict::Valid);
+    let (outcome, core) = step(core, envelope(&config, &p, &post), &verify).await;
+    assert_eq!(
+        outcome,
+        Outcome::PayloadVerified {
+            block_root: root(&p)
+        }
+    );
+    assert!(core.payload_verified(&root(&p)));
+    assert_eq!(el.new_payloads(), vec![hash(0x69), hash(0x68)]);
+}
+
+/// An unsent `TIMEOUT` is refused also for a payload that the table already has `Valid`. Two
+/// committed siblings carry the same payload. The envelope of the first imports on VALID. The
+/// newPayload of the second then waits behind a call that the EL holds for [`BUSY_EL`], and
+/// cl-engine answers it `TIMEOUT` unsent. That envelope is IGNORE: its block's payload is not
+/// verified, the table keeps `Valid` and no EL contradiction, and the EL never saw the call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unsent_timeout_is_refused_for_a_payload_the_table_has_valid() {
+    let el = El::start().await;
+    let f = fixture();
+    let (first, first_post) = payload_block(&f, 0x6a, 1);
+    let (second, second_post) = payload_block(&f, 0x6a, 2);
+    let (busy, busy_post) = payload_block(&f, 0x6b, 3);
+    let Fixture { core, config, .. } = f;
+    let verify = FakeVerify::new(Answer::Valid);
+    let core = commit_all(ready(core, &el), &[&first, &second], &verify).await;
+    let (outcome, core) = step(core, envelope(&config, &first, &first_post), &verify).await;
+    assert_eq!(
+        outcome,
+        Outcome::PayloadVerified {
+            block_root: root(&first)
+        }
+    );
+    assert_eq!(
+        core.execution_statuses().status(&hash(0x6a)),
+        Some(ExecutionStatus::Valid)
+    );
+    let roots = [root(&first), root(&second)];
+    let before = observe(&core, &roots);
+
+    el.answer(hash(0x6b), Reply::Delay(BUSY_EL));
+    let busy_client = el.client();
+    let busy_envelope = envelope_of(&busy, &busy_post, &config);
+    let busy_call = tokio::spawn(async move {
+        busy_client
+            .new_payload(
+                &busy_envelope.message,
+                &busy_post.latest_execution_payload_bid,
+            )
+            .await
+    });
+    let wall = std::time::Instant::now();
+    while el.new_payloads().len() < 2 {
+        assert!(
+            wall.elapsed() < WALL_LIMIT,
+            "the busy call never reached the EL"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let started = std::time::Instant::now();
+    let (outcome, core) = step(core, envelope(&config, &second, &second_post), &verify).await;
+    let took = started.elapsed();
+    assert!(matches!(outcome, Outcome::Ignored(_)), "{outcome:?}");
+    assert!(
+        took < BUSY_EL,
+        "answered only after the call ahead: {took:?}"
+    );
+    assert_eq!(
+        el.new_payloads(),
+        vec![hash(0x6a), hash(0x6b)],
+        "the second envelope's newPayload reached the EL"
+    );
+    let statuses = core.execution_statuses();
+    assert_eq!(statuses.status(&hash(0x6a)), Some(ExecutionStatus::Valid));
+    assert!(!statuses.el_contradiction());
+    assert!(!core.payload_verified(&root(&second)));
+    assert_eq!(observe(&core, &roots), before);
+    assert_eq!(busy_call.await.unwrap(), ElVerdict::Valid);
+}
+
+/// The engine wait of a core that keeps the default, as a number: 8 s, the newPayload client's
+/// wait for one call.
+const DEFAULT_WAIT: Duration = Duration::from_secs(8);
 
 /// The most wall-clock time the core has for an answer that is due on the frozen clock: the
 /// clock cannot move then, so no Tokio timer bounds the wait.
@@ -466,10 +608,10 @@ async fn within_wall<T>(fut: impl std::future::Future<Output = T>, limit: Durati
 
 /// A core that keeps the default engine wait, and a newPayload call that never answers,
 /// answers VALID 1 ms after that wait, or takes 5 s to connect and 5 s more to answer VALID
-/// (each wait under 6 s, both over it). On the frozen paused clock, the envelope has no answer
-/// 1 ms before 6 s, and at 6 s it is IGNORE and records nothing. The writer is free then: the
-/// item queued behind the envelope is served at 6 s too. A writer that waits longer (12 s) has
-/// no answer at 6 s and fails this test.
+/// (each wait under 8 s, both over it). On the frozen paused clock, the envelope has no answer
+/// 1 ms before 8 s, and at 8 s it is IGNORE and records nothing. The writer is free then: the
+/// item queued behind the envelope is served at 8 s too. A writer that waits longer (12 s) has
+/// no answer at 8 s and fails this test, and so does one that waits 6 s.
 #[tokio::test(start_paused = true)]
 async fn a_slow_new_payload_frees_the_writer_at_the_default_engine_wait() {
     let f = fixture();
@@ -519,7 +661,7 @@ async fn a_slow_new_payload_frees_the_writer_at_the_default_engine_wait() {
         tokio::time::advance(ms(1)).await;
         let served = within_wall(&mut reply, WALL_LIMIT)
             .await
-            .unwrap_or_else(|| panic!("{slow:?}: no answer at 6 s: the writer waits longer"))
+            .unwrap_or_else(|| panic!("{slow:?}: no answer at 8 s: the writer waits longer"))
             .expect("the core answers");
         assert!(
             matches!(served.outcome, Outcome::Ignored(_)),

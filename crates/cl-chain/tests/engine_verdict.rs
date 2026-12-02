@@ -1,13 +1,14 @@
 //! The newPayload verdict contract: `verdict::map` of every `PayloadStatusV1`,
 //! [`NewPayloadClient`] against a mock `ethswarm.engine.v1` server on a Unix socket, and the
-//! per-block [`ExecutionStatuses`]. The client tests run on paused time, so the 6 s waits take
-//! no wall-clock time; the timeout test also holds the paused clock still ([`freeze`]), so only
-//! `tokio::time::advance` moves it. The concurrency tests, which wait for nothing, run on real
-//! time.
+//! per-block [`ExecutionStatuses`]. The client tests run on paused time, so the 6 s and 8 s
+//! waits take no wall-clock time; the timeout test also holds the paused clock still
+//! ([`freeze`]), so only `tokio::time::advance` moves it. The concurrency tests, which wait for
+//! nothing, run on real time.
 
+use cl_chain::core::DEFAULT_ENGINE_TIMEOUT;
 use cl_chain::engine::client::{
-    new_payload_json, EngineSeq, NewPayloadClient, NewPayloadMetrics, CALL_TIMEOUT,
-    MAX_NEW_PAYLOAD_JSON_BYTES, NEW_PAYLOAD_V5_TIMEOUT,
+    new_payload_json, EngineSeq, NewPayloadClient, NewPayloadMetrics, MAX_NEW_PAYLOAD_JSON_BYTES,
+    NEW_PAYLOAD_CALL_TIMEOUT, NEW_PAYLOAD_V5_TIMEOUT,
 };
 use cl_chain::engine::verdict::{self, ElVerdict, ExecutionStatus, ExecutionStatuses, Reason};
 use consensus_types::gloas::{
@@ -162,6 +163,8 @@ fn engine_error(kind: pb::EngineErrorKind) -> Answer {
 struct MockEngine {
     script: Arc<Mutex<VecDeque<(Duration, Answer)>>>,
     seen: Arc<Mutex<Vec<pb::NewPayloadRequest>>>,
+    /// The `grpc-timeout` header of each request, as it came.
+    grpc_timeouts: Arc<Mutex<Vec<Option<String>>>>,
     /// Notified each time a request is recorded.
     recorded: Arc<Notify>,
     together: Option<Arc<Barrier>>,
@@ -204,6 +207,12 @@ impl EngineService for MockEngine {
         &self,
         request: Request<pb::NewPayloadRequest>,
     ) -> Result<Response<pb::NewPayloadResponse>, Status> {
+        let grpc_timeout = request
+            .metadata()
+            .get("grpc-timeout")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        self.grpc_timeouts.lock().unwrap().push(grpc_timeout);
         let req = request.into_inner();
         self.seen.lock().unwrap().push(req.clone());
         self.recorded.notify_waiters();
@@ -578,9 +587,10 @@ fn status_of(kind: Kind) -> Option<pb::PayloadStatus> {
     })
 }
 
-/// The client's wait for cl-engine's answer, as a number: [`CALL_TIMEOUT`] must be 6 s, the
-/// Engine API's own wait for `engine_newPayloadV5`, and no longer.
-const CLIENT_WAIT: Duration = Duration::from_secs(6);
+/// The client's wait for one call, connection included, as a number: [`NEW_PAYLOAD_CALL_TIMEOUT`]
+/// must be 8 s. It is cl-engine's wait for the EL, its 0.5 s margin, and 1.5 s that a call may
+/// wait in cl-engine's queue. The chain core waits as long ([`DEFAULT_ENGINE_TIMEOUT`]).
+const CLIENT_WAIT: Duration = Duration::from_secs(8);
 /// cl-engine's wait for the EL on `engine_newPayloadV5` (`amsterdam.md`), as a number:
 /// [`NEW_PAYLOAD_V5_TIMEOUT`] must be 6 s.
 const ENGINE_WAIT: Duration = Duration::from_secs(6);
@@ -657,56 +667,61 @@ async fn verdict_at(
     (verdict, start.elapsed())
 }
 
-/// The two waits are the same 6 s. A VALID 1 ms inside it is taken. cl-engine's own TIMEOUT for
-/// the EL comes at 6 s, when the client's wait ends too: either one ends the call then, with no
-/// verdict. A cl-engine that never answers, a VALID 1 ms after the client's wait and one 1 s
-/// after it end at 6 s, not before and not later: a client that waits longer (7 s, 12 s) has no
-/// verdict at 6 s and fails this test. None of these permits the import or records a status,
-/// and no request shortens cl-engine's wait (`timeout_ms` 0).
+/// cl-engine waits 6 s for the EL, and the client waits 8 s for cl-engine. A VALID that comes
+/// after cl-engine's 6 s and 1 ms inside the client's wait is taken: a call that waited in
+/// cl-engine's queue, then got the whole EL wait. cl-engine's own TIMEOUT for the EL ends the
+/// call when it comes, with no verdict. A cl-engine that never answers, a VALID 1 ms after the
+/// client's wait and one 1 s after it end at 8 s, not before and not later: a client that waits
+/// longer (12 s) has no verdict at 8 s and fails this test. So does one that waits 6 s, whose
+/// VALID at 7 s is lost. None of these permits the import or records a status, and no request
+/// shortens cl-engine's wait (`timeout_ms` 0).
 #[tokio::test(start_paused = true)]
 async fn timeout_never_valid() {
     assert_eq!(NEW_PAYLOAD_V5_TIMEOUT, ENGINE_WAIT);
-    assert_eq!(CALL_TIMEOUT, CLIENT_WAIT);
+    assert_eq!(NEW_PAYLOAD_CALL_TIMEOUT, CLIENT_WAIT);
+    assert_eq!(DEFAULT_ENGINE_TIMEOUT, CLIENT_WAIT);
     let _frozen = freeze();
     let s = setup();
     let mut statuses = ExecutionStatuses::new();
     let ms = Duration::from_millis;
 
     let first = block(1, 0);
-    let just_under = ENGINE_WAIT - ms(1);
-    let (verdict, took) = verdict_at(&s, &first, just_under, Answer::Valid, just_under).await;
-    assert_eq!(verdict, ElVerdict::Valid);
-    assert_eq!(took, just_under);
+    for valid in [ENGINE_WAIT + Duration::from_secs(1), CLIENT_WAIT - ms(1)] {
+        let (verdict, took) = verdict_at(&s, &first, valid, Answer::Valid, valid).await;
+        assert_eq!(verdict, ElVerdict::Valid, "{valid:?}");
+        assert_eq!(took, valid);
+    }
 
     let block = block(2, 1);
     let engine_timeout = Reason::Engine(pb::EngineErrorKind::Timeout as i32);
+    let out_of_time = vec![Reason::Timeout];
     let unverified = [
-        // cl-engine's wait for the EL ran out at 6 s, as the client's did.
+        // cl-engine's wait for the EL ran out at 6 s.
         (
             ENGINE_WAIT,
             engine_error(pb::EngineErrorKind::Timeout),
             ENGINE_WAIT,
-            vec![engine_timeout, Reason::Timeout],
+            vec![engine_timeout],
         ),
         // cl-engine never answers.
         (
             Duration::ZERO,
             Answer::Stall,
             CLIENT_WAIT,
-            vec![Reason::Timeout],
+            out_of_time.clone(),
         ),
         // The VALID comes just after the client gave up, and well after.
         (
             CLIENT_WAIT + ms(1),
             Answer::Valid,
             CLIENT_WAIT,
-            vec![Reason::Timeout],
+            out_of_time.clone(),
         ),
         (
             CLIENT_WAIT + Duration::from_secs(1),
             Answer::Valid,
             CLIENT_WAIT,
-            vec![Reason::Timeout],
+            out_of_time,
         ),
     ];
     for (after, answer, at, reasons) in unverified {
@@ -728,6 +743,177 @@ async fn timeout_never_valid() {
     for req in s.mock.seen() {
         assert_eq!(req.timeout_ms, 0, "seq {}", req.seq);
     }
+}
+
+/// A `grpc-timeout` value (gRPC over HTTP/2: 1 to 8 digits, then `H`, `M`, `S`, `m`, `u` or `n`).
+fn grpc_timeout(text: &str) -> Option<Duration> {
+    let (digits, unit) = text.split_at(text.len().checked_sub(1)?);
+    if !(1..=8).contains(&digits.len()) || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n: u64 = digits.parse().ok()?;
+    Some(match unit {
+        "H" => Duration::from_secs(n * 3600),
+        "M" => Duration::from_secs(n * 60),
+        "S" => Duration::from_secs(n),
+        "m" => Duration::from_millis(n),
+        "u" => Duration::from_micros(n),
+        "n" => Duration::from_nanos(n),
+        _ => return None,
+    })
+}
+
+/// Each newPayload request tells cl-engine how long the client still waits for its answer: a
+/// `grpc-timeout` of the time left of the call's one wait. On the frozen clock no time passes
+/// before the request, a first connection included, so it is the whole 8 s. cl-engine then
+/// sends a queued call to the EL only while the EL's answer can still come back inside it.
+#[tokio::test(start_paused = true)]
+async fn the_new_payload_request_carries_the_clients_wait_as_its_grpc_timeout() {
+    let _frozen = freeze();
+    let s = setup();
+    for n in [1, 2] {
+        let verdict = s.send(&block(n, 0), Duration::ZERO, Answer::Valid).await;
+        assert_eq!(verdict, ElVerdict::Valid);
+    }
+    let headers = s.mock.grpc_timeouts.lock().unwrap().clone();
+    assert_eq!(headers.len(), 2, "{headers:?}");
+    for header in headers {
+        assert_eq!(
+            header.as_deref().and_then(grpc_timeout),
+            Some(CLIENT_WAIT),
+            "{header:?}"
+        );
+    }
+}
+
+/// Polls `fut` once, in the test's task.
+async fn poll_once<F: std::future::Future>(
+    mut fut: std::pin::Pin<&mut F>,
+) -> std::task::Poll<F::Output> {
+    std::future::poll_fn(|cx| std::task::Poll::Ready(fut.as_mut().poll(cx))).await
+}
+
+/// The call's one deadline covers its connection. Here the connection takes 2 s on the frozen
+/// clock: the call is polled once, starts to connect, and is polled again only after the clock
+/// has moved 2 s. Its request then carries a `grpc-timeout` of the 6 s left, not the whole 8 s.
+#[tokio::test(start_paused = true)]
+async fn time_spent_connecting_comes_off_the_grpc_timeout() {
+    let _frozen = freeze();
+    let s = setup();
+    let connecting = Duration::from_secs(2);
+    let block = block(1, 0);
+    s.mock.answer(Duration::ZERO, Answer::Valid);
+    let start = Instant::now();
+    let call = s.client.new_payload(&block.envelope, &block.bid);
+    tokio::pin!(call);
+    assert!(poll_once(call.as_mut()).await.is_pending(), "connecting");
+    tokio::time::advance(connecting).await;
+    let verdict = within_wall(call, WALL_LIMIT).await.expect("a verdict");
+    assert_eq!(verdict, ElVerdict::Valid);
+    assert_eq!(start.elapsed(), connecting);
+    let headers = s.mock.grpc_timeouts.lock().unwrap().clone();
+    assert_eq!(headers.len(), 1, "{headers:?}");
+    assert_eq!(
+        headers[0].as_deref().and_then(grpc_timeout),
+        Some(CLIENT_WAIT - connecting),
+        "{headers:?}"
+    );
+}
+
+/// A call that finds no connection waits while another call opens one, but no longer than its
+/// own deadline. Here the call that opens it stalls: it takes the lock on opening, starts to
+/// connect, and is not polled again. A second call starts 1 s later and waits for that lock. It
+/// ends at its own deadline, 8 s after its start, with no verdict (`Timeout`) and no request
+/// sent. Whatever the other call does, it does not hold this one past its deadline.
+#[tokio::test(start_paused = true)]
+async fn a_call_waiting_for_another_calls_connection_ends_at_its_own_deadline() {
+    let _frozen = freeze();
+    let s = setup();
+    let (first, second) = (block(1, 0), block(2, 1));
+    let opening = s.client.new_payload(&first.envelope, &first.bid);
+    tokio::pin!(opening);
+    assert!(poll_once(opening.as_mut()).await.is_pending(), "connecting");
+    tokio::time::advance(Duration::from_secs(1)).await;
+
+    let start = Instant::now();
+    let waiting = s.client.new_payload(&second.envelope, &second.bid);
+    tokio::pin!(waiting);
+    assert!(poll_once(waiting.as_mut()).await.is_pending());
+    tokio::time::advance(CLIENT_WAIT - Duration::from_millis(1)).await;
+    assert!(
+        poll_once(waiting.as_mut()).await.is_pending(),
+        "a verdict before its deadline"
+    );
+    tokio::time::advance(Duration::from_millis(1)).await;
+    let verdict = within_wall(waiting, WALL_LIMIT)
+        .await
+        .unwrap_or_else(|| panic!("no verdict at its deadline: it waits for the other call"));
+    assert_eq!(verdict, ElVerdict::NotVerified(Reason::Timeout));
+    assert_eq!(start.elapsed(), CLIENT_WAIT);
+    assert!(s.mock.seen().is_empty(), "a request was sent");
+}
+
+/// The connection is part of the call's one wait, also when the call opens it late. A first
+/// call takes the lock on opening and stalls. A second call starts with it and waits for the
+/// lock. The first call is dropped exactly at the second call's deadline, 8 s in. The second
+/// call gets the lock then (a wait with a deadline polls what it waits for first), and only then
+/// starts to connect. That connect is past the call's deadline, so it is cut off at once: the
+/// call ends there with no connection (`Connect`), unsent. A connect with a fresh 8 s of its
+/// own would open one past the deadline instead. A Unix socket connect is done as soon as the
+/// reactor sees the socket, so no test can hold one open longer than this.
+#[tokio::test(start_paused = true)]
+async fn a_connection_opened_at_the_calls_deadline_is_cut_off() {
+    let _frozen = freeze();
+    let s = setup();
+    let (first, second) = (block(1, 0), block(2, 1));
+    let mut opening = Box::pin(s.client.new_payload(&first.envelope, &first.bid));
+    assert!(poll_once(opening.as_mut()).await.is_pending(), "connecting");
+
+    let start = Instant::now();
+    let late = s.client.new_payload(&second.envelope, &second.bid);
+    tokio::pin!(late);
+    assert!(poll_once(late.as_mut()).await.is_pending());
+    tokio::time::advance(CLIENT_WAIT).await;
+    drop(opening);
+    let verdict = within_wall(late, WALL_LIMIT)
+        .await
+        .unwrap_or_else(|| panic!("no verdict at its deadline"));
+    assert_eq!(verdict, ElVerdict::NotVerified(Reason::Connect));
+    assert_eq!(start.elapsed(), CLIENT_WAIT);
+    assert!(s.mock.seen().is_empty(), "a request was sent");
+}
+
+/// One newPayload call has four waits, and they end in this order. cl-engine's wait for the EL
+/// ends first, with its margin for the trip back (cl-chain's copy of the EL wait is
+/// cl-engine's own). The client's wait ends next. It goes out as the request's `grpc-timeout`,
+/// and cl-engine sends a queued call only if the EL wait and its margin fit inside it. The chain
+/// core's wait is not shorter, or it would cut off a call that cl-engine sent in time.
+/// cl-engine's request deadline for newPayload ends last.
+#[test]
+fn the_waits_on_a_new_payload_call_end_in_order() {
+    assert_eq!(
+        NEW_PAYLOAD_V5_TIMEOUT,
+        cl_engine::client::NEW_PAYLOAD_V5_TIMEOUT,
+        "cl-chain's copy of cl-engine's wait for the EL"
+    );
+    // The request deadline cl-engine gives newPayload by default.
+    let request_deadline = cl_engine::server::Limits::default().request_timeout;
+    let fits = cl_engine::client::NEW_PAYLOAD_V5_TIMEOUT + cl_engine::server::RESPONSE_MARGIN;
+    assert!(
+        fits < NEW_PAYLOAD_CALL_TIMEOUT,
+        "the EL wait and cl-engine's margin ({fits:?}) must fit inside the client's wait \
+         ({NEW_PAYLOAD_CALL_TIMEOUT:?}), its grpc-timeout, or cl-engine never sends the call"
+    );
+    assert!(
+        NEW_PAYLOAD_CALL_TIMEOUT <= DEFAULT_ENGINE_TIMEOUT,
+        "the core's wait ({DEFAULT_ENGINE_TIMEOUT:?}) must not cut off the client's \
+         ({NEW_PAYLOAD_CALL_TIMEOUT:?})"
+    );
+    assert!(
+        DEFAULT_ENGINE_TIMEOUT < request_deadline,
+        "the core's wait ({DEFAULT_ENGINE_TIMEOUT:?}) must end before cl-engine's newPayload \
+         request deadline ({request_deadline:?})"
+    );
 }
 
 /// VALID must carry the submitted payload's `block_hash` as `latestValidHash` (`paris.md`,
