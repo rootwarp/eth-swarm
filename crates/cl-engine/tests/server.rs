@@ -1769,6 +1769,60 @@ async fn a_new_payload_with_an_8_s_wait_is_sent_only_in_its_first_1_5_s() {
     next.abort();
 }
 
+/// The tie. A newPayload whose caller waits 8 s is queued behind a forkchoiceUpdated that the
+/// EL holds for exactly 1.5 s, the newPayload's send-by. The worker is free at 1.5 s, and the
+/// send-by is over then. So the newPayload is answered `TIMEOUT` at 1.5 s and never sent. The
+/// queue moves on: the next newPayload is the one the EL sees.
+///
+/// Three checks meet at this moment, and this test sees only that all of them hold. The worker
+/// checks the send-by before it starts the job and again right before it claims it
+/// (`now < send_by`). The caller's side gives the job up at the send-by on its own timer. So
+/// this test would still pass if the check before the claim were `now <= send_by`. The queue's
+/// unit test `a_job_ready_to_send_exactly_at_its_send_by_is_not_sent` pins that check alone.
+#[tokio::test(start_paused = true)]
+async fn a_new_payload_whose_send_by_comes_as_the_call_ahead_ends_is_not_sent() {
+    let _frozen = freeze();
+    let ms = Duration::from_millis;
+    // 8 s less the 6 s EL wait and the 0.5 s margin.
+    let send_by = ms(1500);
+    let running = start(acl(me(), &[NEW_PAYLOAD, FORKCHOICE]), Limits::default()).await;
+    running
+        .mock
+        .set_method_delay(FORKCHOICE_UPDATED_V4, send_by);
+    running.mock.push_result(forkchoice_valid());
+
+    let started = tokio::time::Instant::now();
+    let busy = queued_forkchoice_updated(&running.path, 1, None).await;
+    reached(&running.mock, FORKCHOICE_UPDATED_V4).await;
+    let unsent = timed_new_payload(&running.path, 2, Some(NEW_PAYLOAD_SENDER_WAIT)).await;
+    queued(&running, 1).await;
+
+    tokio::time::advance(send_by - ms(1)).await;
+    assert!(!unsent.is_finished(), "answered before its send-by");
+    assert!(!busy.is_finished(), "the call ahead ended before 1.5 s");
+    tokio::time::advance(ms(1)).await;
+    let (answer, at) = finished(busy, "the forkchoiceUpdated ahead was not answered").await;
+    answer.expect("the forkchoiceUpdated ahead is answered");
+    assert_eq!(at - started, send_by, "the worker is free at the send-by");
+    let (answer, at) = finished(unsent, "not answered at its send-by").await;
+    let reply = answer.expect("cl-engine answers the newPayload");
+    assert!(reply.status.is_none(), "{reply:?}");
+    assert_eq!(
+        reply.error.map(|error| error.kind),
+        Some(pb::EngineErrorKind::Timeout as i32)
+    );
+    assert_eq!(at - started, send_by);
+
+    let next = timed_new_payload(&running.path, 3, None).await;
+    let (answer, _) = finished(next, "the next newPayload was not answered").await;
+    answer.expect("the next newPayload is answered");
+    assert_eq!(
+        new_payload_seqs(&running.mock),
+        [Some(3)],
+        "the newPayload whose send-by had come went to the EL"
+    );
+}
+
 const FORKCHOICE_GATED: &str = "/ethswarm.engine.v1.EngineService/ForkchoiceUpdatedGated";
 
 /// The caller's side of a `ForkchoiceUpdatedGated` stream, past cl-engine's hello.

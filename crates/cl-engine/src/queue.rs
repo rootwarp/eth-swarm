@@ -1123,4 +1123,37 @@ mod tests {
             "sent after its send-by"
         );
     }
+
+    /// The tie at the claim. The worker starts the job before its send-by and is held right
+    /// before the claim. It goes on exactly at the send-by, with the connection ready. The
+    /// caller's side is not polled again until the worker has decided, so it has not given the
+    /// job up. Only the check right before the claim (`now < send_by`) is left. It refuses: the
+    /// job is answered `TIMEOUT` and never sent.
+    #[tokio::test(start_paused = true)]
+    async fn a_job_ready_to_send_exactly_at_its_send_by_is_not_sent() {
+        let _frozen = freeze();
+        let secret = test_secret([0x5a; 32]);
+        let mock = MockEl::start(secret.expose_secret(), required_methods()).await;
+        let queue = queue_on(&mock, secret).await;
+        let (reached, go) = queue.session().hold_before_ready();
+        let send_by = Instant::now() + Duration::from_millis(100);
+        let method = "engine_newPayloadV5";
+        let timeout = Duration::from_secs(6);
+        let call = queue.call_by(1, method, json!([1]), timeout, Some(send_by));
+        tokio::pin!(call);
+        assert!(poll_once(call.as_mut()).await.is_pending());
+        reached.notified().await;
+        // No await between the release and the clock's move: the worker has not run yet.
+        go.notify_one();
+        tokio::time::advance(Duration::from_millis(100)).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        let answered = call.await;
+        assert!(matches!(answered, Err(CallError::Timeout)), "{answered:?}");
+        assert!(
+            !mock.seen().iter().any(|seen| seen.method == method),
+            "sent at its send-by"
+        );
+    }
 }

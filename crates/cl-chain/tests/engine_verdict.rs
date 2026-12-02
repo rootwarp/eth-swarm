@@ -786,6 +786,103 @@ async fn the_new_payload_request_carries_the_clients_wait_as_its_grpc_timeout() 
     }
 }
 
+/// Polls `fut` once, in the test's task.
+async fn poll_once<F: std::future::Future>(
+    mut fut: std::pin::Pin<&mut F>,
+) -> std::task::Poll<F::Output> {
+    std::future::poll_fn(|cx| std::task::Poll::Ready(fut.as_mut().poll(cx))).await
+}
+
+/// The call's one deadline covers its connection. Here the connection takes 2 s on the frozen
+/// clock: the call is polled once, starts to connect, and is polled again only after the clock
+/// has moved 2 s. Its request then carries a `grpc-timeout` of the 6 s left, not the whole 8 s.
+#[tokio::test(start_paused = true)]
+async fn time_spent_connecting_comes_off_the_grpc_timeout() {
+    let _frozen = freeze();
+    let s = setup();
+    let connecting = Duration::from_secs(2);
+    let block = block(1, 0);
+    s.mock.answer(Duration::ZERO, Answer::Valid);
+    let start = Instant::now();
+    let call = s.client.new_payload(&block.envelope, &block.bid);
+    tokio::pin!(call);
+    assert!(poll_once(call.as_mut()).await.is_pending(), "connecting");
+    tokio::time::advance(connecting).await;
+    let verdict = within_wall(call, WALL_LIMIT).await.expect("a verdict");
+    assert_eq!(verdict, ElVerdict::Valid);
+    assert_eq!(start.elapsed(), connecting);
+    let headers = s.mock.grpc_timeouts.lock().unwrap().clone();
+    assert_eq!(headers.len(), 1, "{headers:?}");
+    assert_eq!(
+        headers[0].as_deref().and_then(grpc_timeout),
+        Some(CLIENT_WAIT - connecting),
+        "{headers:?}"
+    );
+}
+
+/// A call that finds no connection waits while another call opens one, but no longer than its
+/// own deadline. Here the call that opens it stalls: it takes the lock on opening, starts to
+/// connect, and is not polled again. A second call starts 1 s later and waits for that lock. It
+/// ends at its own deadline, 8 s after its start, with no verdict (`Timeout`) and no request
+/// sent. Whatever the other call does, it does not hold this one past its deadline.
+#[tokio::test(start_paused = true)]
+async fn a_call_waiting_for_another_calls_connection_ends_at_its_own_deadline() {
+    let _frozen = freeze();
+    let s = setup();
+    let (first, second) = (block(1, 0), block(2, 1));
+    let opening = s.client.new_payload(&first.envelope, &first.bid);
+    tokio::pin!(opening);
+    assert!(poll_once(opening.as_mut()).await.is_pending(), "connecting");
+    tokio::time::advance(Duration::from_secs(1)).await;
+
+    let start = Instant::now();
+    let waiting = s.client.new_payload(&second.envelope, &second.bid);
+    tokio::pin!(waiting);
+    assert!(poll_once(waiting.as_mut()).await.is_pending());
+    tokio::time::advance(CLIENT_WAIT - Duration::from_millis(1)).await;
+    assert!(
+        poll_once(waiting.as_mut()).await.is_pending(),
+        "a verdict before its deadline"
+    );
+    tokio::time::advance(Duration::from_millis(1)).await;
+    let verdict = within_wall(waiting, WALL_LIMIT)
+        .await
+        .unwrap_or_else(|| panic!("no verdict at its deadline: it waits for the other call"));
+    assert_eq!(verdict, ElVerdict::NotVerified(Reason::Timeout));
+    assert_eq!(start.elapsed(), CLIENT_WAIT);
+    assert!(s.mock.seen().is_empty(), "a request was sent");
+}
+
+/// The connection is part of the call's one wait, also when the call opens it late. A first
+/// call takes the lock on opening and stalls. A second call starts with it and waits for the
+/// lock. The first call is dropped exactly at the second call's deadline, 8 s in. The second
+/// call gets the lock then (a wait with a deadline polls what it waits for first), and only then
+/// starts to connect. That connect is past the call's deadline, so it is cut off at once: the
+/// call ends there with no connection (`Connect`), unsent. A connect with a fresh 8 s of its
+/// own would open one past the deadline instead. A Unix socket connect is done as soon as the
+/// reactor sees the socket, so no test can hold one open longer than this.
+#[tokio::test(start_paused = true)]
+async fn a_connection_opened_at_the_calls_deadline_is_cut_off() {
+    let _frozen = freeze();
+    let s = setup();
+    let (first, second) = (block(1, 0), block(2, 1));
+    let mut opening = Box::pin(s.client.new_payload(&first.envelope, &first.bid));
+    assert!(poll_once(opening.as_mut()).await.is_pending(), "connecting");
+
+    let start = Instant::now();
+    let late = s.client.new_payload(&second.envelope, &second.bid);
+    tokio::pin!(late);
+    assert!(poll_once(late.as_mut()).await.is_pending());
+    tokio::time::advance(CLIENT_WAIT).await;
+    drop(opening);
+    let verdict = within_wall(late, WALL_LIMIT)
+        .await
+        .unwrap_or_else(|| panic!("no verdict at its deadline"));
+    assert_eq!(verdict, ElVerdict::NotVerified(Reason::Connect));
+    assert_eq!(start.elapsed(), CLIENT_WAIT);
+    assert!(s.mock.seen().is_empty(), "a request was sent");
+}
+
 /// One newPayload call has four waits, and they end in this order. cl-engine's wait for the EL
 /// ends first, with its margin for the trip back (cl-chain's copy of the EL wait is
 /// cl-engine's own). The client's wait ends next. It goes out as the request's `grpc-timeout`,
