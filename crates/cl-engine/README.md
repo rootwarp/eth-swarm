@@ -110,6 +110,12 @@ bound by `ipc::uds::bind`. It is a trust boundary:
   shorten it (`common.md`: the CL MUST wait the method's timeout). An EL error, timeout, a
   `forkchoiceUpdated` result without `payloadStatus`, or a `latestValidHash`/`payloadId` that is
   not `null` or exactly 32/8 bytes is an `EngineError`, never `VALID`.
+- A newPayload or forkchoiceUpdated may carry the caller's `grpc-timeout`. It is then sent to
+  the EL only while its EL wait and a 500 ms margin (`RESPONSE_MARGIN`) fit inside that wait.
+  Otherwise it is answered `TIMEOUT` unsent, never `SYNCING`. cl-chain waits 8 s for newPayload
+  (6 s EL wait) and 10 s for forkchoiceUpdated (8 s EL wait). So either may wait 1.5 s in the
+  queue. newPayload has no gate: one queued before cl-chain's forkchoiceUpdated sender halts
+  still reaches the EL.
 - Errors and logs carry codes, UIDs and fixed text, never the secret or a payload.
 
 `tests/server.rs` serves the mock EL over a socket: a wrong-UID peer, unknown and near-miss

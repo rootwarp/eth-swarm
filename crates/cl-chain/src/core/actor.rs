@@ -198,7 +198,7 @@
 //! - `verify_execution_payload_envelope` on the post-state of the block. The signature goes to
 //!   cl-verify with the deadline of a block import; a failed check is REJECT, no verdict IGNORE.
 //!   Last, the newPayload call runs on the runtime of the core, which waits up to
-//!   [`ChainCore::with_engine_timeout`] ([`DEFAULT_ENGINE_TIMEOUT`], 6 s) for the whole call:
+//!   [`ChainCore::with_engine_timeout`] ([`DEFAULT_ENGINE_TIMEOUT`], 8 s) for the whole call:
 //!   a call with no verdict by then is dropped, and the core goes on. The core records the
 //!   verdict in its [`ExecutionStatuses`], the only writer of it. If the EL has now contradicted
 //!   itself, the envelope is IGNORE. Else only the table's permit
@@ -224,7 +224,7 @@ use super::advance::{
 use super::envelope::EnvelopeHooks;
 use super::seen::Refused;
 use super::snapshot::{max_pre_states, Snapshots, PRE_STATE_EPOCHS};
-use crate::engine::client::{NewPayload, CALL_TIMEOUT};
+use crate::engine::client::{NewPayload, NEW_PAYLOAD_CALL_TIMEOUT};
 use crate::engine::fcu::{
     forkchoice_args, Bid, ForkchoiceArgs, ForkchoiceSink, ForkchoiceView, PayloadStatus,
     CUSTODY_COLUMN_BYTES,
@@ -268,10 +268,14 @@ use tree_hash::TreeHash;
 pub const DEFAULT_VERIFY_TIMEOUT: Duration = Duration::from_secs(4);
 
 /// The time an envelope import gives the EL's newPayload verdict, from the start of the call:
-/// the wait of [`NewPayloadClient`](crate::engine::client::NewPayloadClient) for cl-engine's
-/// answer, 6 s, the Engine API's wait for `engine_newPayloadV5`. The core thread waits for it,
-/// and no longer: it is one wait around the whole call, a connection to cl-engine included.
-pub const DEFAULT_ENGINE_TIMEOUT: Duration = CALL_TIMEOUT;
+/// the wait of [`NewPayloadClient`](crate::engine::client::NewPayloadClient) for one call, 8 s.
+/// That is the EL's 6 s, cl-engine's 0.5 s margin, and 1.5 s of queue wait. A shorter wait here
+/// would cut off a call that cl-engine sent in time. The core thread waits for it, and no
+/// longer: it is one wait around the whole call, a connection to cl-engine included. The worst
+/// case is a stuck EL. An envelope that comes 6 s into its slot then holds the core until 14 s.
+/// That is 2 s past the next slot's proposal. It is 1 s before that slot's attestations are due
+/// (3 s into it).
+pub const DEFAULT_ENGINE_TIMEOUT: Duration = NEW_PAYLOAD_CALL_TIMEOUT;
 
 /// The most slots a block can be ahead of the slot of the wall clock: one slot of clock skew
 /// between the core and the proposer. The gossip rule (`MAXIMUM_GOSSIP_CLOCK_DISPARITY`) is

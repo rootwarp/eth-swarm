@@ -818,11 +818,13 @@ fn forkchoice_valid() -> serde_json::Value {
     serde_json::json!({"payloadStatus": status, "payloadId": null})
 }
 
-/// A caller's `grpc-timeout` longer than the method's request deadline does not extend it. The
-/// call is cut off (`CANCELLED`) at the method's deadline, not at the caller's. For
-/// forkchoiceUpdated that is its own deadline, not the shared one; every other method keeps the
-/// shared one. A late EL answer shows it on newPayload. On forkchoiceUpdated a body that never
-/// finishes shows it. A read call whose EL wait cannot fit that deadline is never sent
+/// A caller's `grpc-timeout` longer than the method's request deadline does not extend it. A body
+/// that never finishes is cut off (`CANCELLED`) at the method's deadline, not at the caller's.
+/// For forkchoiceUpdated that is its own deadline, not the shared one; newPayload keeps the
+/// shared one. The caller's wait counts only up to that deadline for the send-by too. So a
+/// whole newPayload with the same header is answered `TIMEOUT` at once and never sent: its 6 s
+/// EL wait cannot fit 300 ms. On forkchoiceUpdated, the same cap is shown with a call held in
+/// the queue
 /// ([`a_grpc_timeout_past_the_request_deadline_is_capped_there_for_the_send_by`]).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_longer_grpc_timeout_is_capped_at_the_method_deadline() {
@@ -834,17 +836,65 @@ async fn a_longer_grpc_timeout_is_capped_at_the_method_deadline() {
         ..Limits::default()
     };
     let running = start(acl(me(), &[NEW_PAYLOAD, FORKCHOICE]), limits).await;
-    running
-        .mock
-        .set_method_delay(NEW_PAYLOAD_V5, LATE_EL_ANSWER);
     let caller = Duration::from_secs(30);
     let mut client = EngineServiceClient::new(channel(&running.path).await);
+
+    for (method, deadline, before) in [
+        (FORKCHOICE, own, LATE_EL_ANSWER),
+        (NEW_PAYLOAD, shared, own),
+    ] {
+        let started = std::time::Instant::now();
+        let (cut, _open) =
+            raw_request(&running.path, method, Some("30S"), unfinished_body(), true).await;
+        let elapsed = started.elapsed();
+        assert_eq!(cut.status, http::StatusCode::OK, "{method}");
+        assert_eq!(cut.grpc_status.as_deref(), Some("1"), "{method}: CANCELLED");
+        assert!(
+            elapsed >= deadline && elapsed < before,
+            "{method}: {elapsed:?}"
+        );
+    }
+
+    // Neither call reached the queue, so the newPayload takes seq 1.
+    let mut request = tonic::Request::new(new_payload(1, br#"[{"blockNumber":"0x2"}]"#.to_vec()));
+    request.set_timeout(caller);
+    let started = std::time::Instant::now();
+    let reply = client
+        .new_payload(request)
+        .await
+        .expect("cl-engine answers the newPayload")
+        .into_inner();
+    let elapsed = started.elapsed();
+    assert!(reply.status.is_none(), "{reply:?}");
+    assert_eq!(
+        reply.error.map(|error| error.kind),
+        Some(pb::EngineErrorKind::Timeout as i32)
+    );
+    assert!(elapsed < shared, "{elapsed:?}");
+    assert!(
+        sent(&running.mock).is_empty(),
+        "a newPayload whose EL wait cannot fit the capped wait went to the EL"
+    );
+}
+
+/// A caller's `grpc-timeout` shorter than the method's request deadline is honored: a newPayload
+/// whose body never finishes ends (`CANCELLED`) at the caller's timeout, well inside the 10 s
+/// request deadline. Sent raw, so the server's answer is what comes back, not tonic's client
+/// giving up at the same moment. A whole newPayload with that header is never sent: its 6 s EL
+/// wait cannot fit the caller's wait. It is answered `TIMEOUT` at once instead. So is a
+/// forkchoiceUpdated
+/// ([`a_forkchoice_updated_whose_caller_waits_less_than_the_el_wait_is_answered_at_once_unsent`]).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shorter_grpc_timeout_ends_the_call_before_the_method_deadline() {
+    let running = start(acl(me(), &[NEW_PAYLOAD]), Limits::default()).await;
+    let caller = Duration::from_millis(300);
+    let header = format!("{}m", caller.as_millis());
 
     let started = std::time::Instant::now();
     let (cut, _open) = raw_request(
         &running.path,
-        FORKCHOICE,
-        Some("30S"),
+        NEW_PAYLOAD,
+        Some(&header),
         unfinished_body(),
         true,
     )
@@ -852,63 +902,26 @@ async fn a_longer_grpc_timeout_is_capped_at_the_method_deadline() {
     let elapsed = started.elapsed();
     assert_eq!(cut.status, http::StatusCode::OK);
     assert_eq!(cut.grpc_status.as_deref(), Some("1"), "CANCELLED");
-    assert!(elapsed >= own && elapsed < LATE_EL_ANSWER, "{elapsed:?}");
+    assert!(elapsed >= caller && elapsed < LATE_EL_ANSWER, "{elapsed:?}");
 
-    // The forkchoiceUpdated never reached the queue, so the newPayload takes seq 1.
-    let mut request = tonic::Request::new(new_payload(1, br#"[{"blockNumber":"0x2"}]"#.to_vec()));
-    request.set_timeout(caller);
+    let payload = grpc_message(&new_payload(1, br#"[{"blockNumber":"0x1"}]"#.to_vec()));
     let started = std::time::Instant::now();
-    let cut = client
-        .new_payload(request)
-        .await
-        .expect_err("newPayload ran past the shared request deadline");
+    let (answered, _) =
+        raw_request(&running.path, NEW_PAYLOAD, Some(&header), payload, false).await;
     let elapsed = started.elapsed();
-    assert_eq!(cut.code(), Code::Cancelled, "{cut:?}");
-    assert!(elapsed >= shared && elapsed < own, "{elapsed:?}");
-    assert_eq!(sent(&running.mock), [NEW_PAYLOAD_V5]);
-}
-
-/// A caller's `grpc-timeout` shorter than the method's request deadline is honored: the call
-/// ends (`CANCELLED`) at the caller's timeout, though the EL answers well inside the deadline, as
-/// the same call without the header shows. Sent raw, so the server's answer is what comes back,
-/// not tonic's client giving up at the same moment. This is shown on newPayload. A
-/// forkchoiceUpdated whose caller waits less than its EL wait is never sent. It is answered at
-/// once instead
-/// ([`a_forkchoice_updated_whose_caller_waits_less_than_the_el_wait_is_answered_at_once_unsent`]).
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_shorter_grpc_timeout_ends_the_call_before_the_method_deadline() {
-    let running = start(acl(me(), &[NEW_PAYLOAD]), Limits::default()).await;
-    running
-        .mock
-        .set_method_delay(NEW_PAYLOAD_V5, LATE_EL_ANSWER);
-    running.mock.push_result(payload_valid());
-    running.mock.push_result(payload_valid());
-    let payload = |seq| grpc_message(&new_payload(seq, br#"[{"blockNumber":"0x1"}]"#.to_vec()));
-
-    let started = std::time::Instant::now();
-    let (answered, _) = raw_request(&running.path, NEW_PAYLOAD, None, payload(1), false).await;
-    assert!(
-        started.elapsed() >= LATE_EL_ANSWER,
-        "{:?}",
-        started.elapsed()
-    );
     assert_eq!(answered.status, http::StatusCode::OK);
     assert_eq!(answered.grpc_status.as_deref(), Some("0"), "OK");
     let reply = pb::NewPayloadResponse::decode(&answered.body[5..]).unwrap();
-    assert!(reply.error.is_none(), "{:?}", reply.error);
+    assert!(reply.status.is_none(), "{reply:?}");
     assert_eq!(
-        reply.status.map(|status| status.status),
-        Some(pb::PayloadStatusKind::Valid as i32)
+        reply.error.map(|error| error.kind),
+        Some(pb::EngineErrorKind::Timeout as i32)
     );
-
-    let caller = Duration::from_millis(300);
-    let header = format!("{}m", caller.as_millis());
-    let started = std::time::Instant::now();
-    let (cut, _) = raw_request(&running.path, NEW_PAYLOAD, Some(&header), payload(2), false).await;
-    let elapsed = started.elapsed();
-    assert_eq!(cut.status, http::StatusCode::OK);
-    assert_eq!(cut.grpc_status.as_deref(), Some("1"), "CANCELLED");
-    assert!(elapsed >= caller && elapsed < LATE_EL_ANSWER, "{elapsed:?}");
+    assert!(elapsed < caller, "{elapsed:?}");
+    assert!(
+        sent(&running.mock).is_empty(),
+        "a newPayload whose answer could not reach its caller went to the EL"
+    );
 }
 
 /// `grpc-timeout` values that do not parse: no unit, a unit that is not one of `HMSmun`, more

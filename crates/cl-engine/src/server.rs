@@ -18,9 +18,11 @@
 //! - Requests the EL could not take as specified are refused before the queue (and their `seq`
 //!   released): lengths of `DATA` fields, at most 128 versioned hashes per getBlobs, and a
 //!   caller's `timeout_ms` only ever raises the spec wait (up to the method's request deadline).
-//! - A forkchoiceUpdated may come with a caller's `grpc-timeout`. It is then sent to the EL only
-//!   while its whole EL wait can end inside that timeout. Otherwise it is answered `TIMEOUT`
-//!   unsent. The timeout counts only up to the method's request deadline.
+//! - A newPayload or forkchoiceUpdated may come with a caller's `grpc-timeout`. It is then sent
+//!   to the EL only while its whole EL wait can end inside that timeout. Otherwise it is
+//!   answered `TIMEOUT` unsent. The timeout counts only up to the method's request deadline.
+//!   newPayload has no gate: one queued before cl-chain's forkchoiceUpdated sender halts still
+//!   goes to the EL.
 //! - `ForkchoiceUpdatedGated` is forkchoiceUpdated on a stream: the same checks, queue job and
 //!   deadlines. Right before the send, the worker asks the caller on the stream ([`Gate`]). The
 //!   call goes to the EL only on the caller's "go". The unary `ForkchoiceUpdated` is not gated.
@@ -159,7 +161,7 @@ impl EngineServer {
     }
 
     /// Runs `job` in the queue, gated by `gate` if given, and gives its answer. A caller with a
-    /// `grpc-timeout` gets a send-by ([`forkchoice_send_by`]).
+    /// `grpc-timeout` gets a send-by ([`caller_send_by`]).
     async fn forkchoice_answer(
         &self,
         job: FcuJob,
@@ -172,7 +174,7 @@ impl EngineServer {
             params,
             timeout,
         } = job;
-        let send_by = caller.map(|CallerDeadline(at)| forkchoice_send_by(at, timeout));
+        let send_by = caller.map(|CallerDeadline(at)| caller_send_by(at, timeout));
         let answer = match gate {
             None => {
                 self.queue
@@ -290,11 +292,16 @@ fn is_go(word: GatedWord, link: &Link) -> bool {
 
 #[tonic::async_trait]
 impl EngineService for EngineServer {
+    /// A caller with a `grpc-timeout` gets a send-by ([`caller_send_by`]). Past it, the call is
+    /// answered `TIMEOUT` unsent, never `SYNCING` or `ACCEPTED`. newPayload has no gate. So one
+    /// queued before cl-chain's forkchoiceUpdated sender halts still reaches the EL. That call
+    /// is wasted, not a state change: cl-chain's core refuses every verdict once halted.
     async fn new_payload(
         &self,
         request: Request<pb::NewPayloadRequest>,
     ) -> Result<Response<pb::NewPayloadResponse>, Status> {
         self.admit(&request)?;
+        let caller = request.extensions().get::<CallerDeadline>().copied();
         let req = request.into_inner();
         let prepared = (|| {
             let method = new_payload_method(req.params.as_ref().map(|p| p.version).unwrap_or(0))?;
@@ -314,7 +321,12 @@ impl EngineService for EngineServer {
             Err(status) => return Err(self.refuse(req.seq, status).await),
         };
         let timeout = timeout_of(req.timeout_ms, spec_timeout(method), self.max_wait);
-        match self.queue.call(req.seq, method, params, timeout).await {
+        let send_by = caller.map(|CallerDeadline(at)| caller_send_by(at, timeout));
+        match self
+            .queue
+            .call_by(req.seq, method, params, timeout, send_by)
+            .await
+        {
             Ok(result) => {
                 let status = payload_status(&result);
                 Ok(Response::new(pb::NewPayloadResponse {
@@ -541,8 +553,8 @@ const FORKCHOICE_UPDATED_PATHS: [&str; 2] = [
 /// ends a call only when its caller sends no header, or a longer one.
 pub const FORKCHOICE_UPDATED_REQUEST_TIMEOUT: Duration = Duration::from_secs(12);
 
-/// What a queued forkchoiceUpdated with a caller deadline keeps free after its whole EL wait. It
-/// covers the trip back to the caller. It also covers the caller's clock: the caller started its
+/// What a queued newPayload or forkchoiceUpdated with a caller deadline keeps free after its
+/// whole EL wait. It covers the trip back to the caller. It also covers the caller's clock: the caller started its
 /// wait before this server read the `grpc-timeout`. Public so that cl-chain's tests can pin it
 /// inside its sender's wait.
 pub const RESPONSE_MARGIN: Duration = Duration::from_millis(500);
@@ -550,11 +562,11 @@ pub const RESPONSE_MARGIN: Duration = Duration::from_millis(500);
 // A gated call's wait for its caller's word stays well inside the margin.
 const _: () = assert!(GATE_REPLY_TIMEOUT.as_millis() * 2 <= RESPONSE_MARGIN.as_millis());
 
-/// The last moment a forkchoiceUpdated may be sent for a caller that waits until `caller`. Its
-/// EL wait `timeout` and [`RESPONSE_MARGIN`] still fit before then. Already past (saturating) if
-/// they never fit. Only forkchoiceUpdated has one. cl-chain's newPayload wait is its 6 s EL wait,
-/// so no queue wait would fit. And a newPayload that times out is `NotVerified`, never `Valid`.
-fn forkchoice_send_by(caller: Instant, timeout: Duration) -> Instant {
+/// The last moment a newPayload or forkchoiceUpdated may be sent for a caller that waits until
+/// `caller`. Its EL wait `timeout` and [`RESPONSE_MARGIN`] still fit before then. Already past
+/// (saturating) if they never fit. cl-chain waits 10 s for forkchoiceUpdated, whose EL wait is
+/// 8 s. It waits 8 s for newPayload, whose EL wait is 6 s. Each leaves 1.5 s of queue wait.
+fn caller_send_by(caller: Instant, timeout: Duration) -> Instant {
     caller
         .checked_sub(timeout.saturating_add(RESPONSE_MARGIN))
         .unwrap_or_else(Instant::now)
@@ -575,9 +587,9 @@ pub struct Limits {
     /// but forkchoiceUpdated ([`Limits::forkchoice_updated_timeout`]). A queued engine call can
     /// take up to twice its own timeout: the queue wait, then the EL's response (see
     /// [`crate::queue`]). So a request cut off here may still reach the EL. The caller must
-    /// treat it as possibly applied. A forkchoiceUpdated with a caller `grpc-timeout` is the
-    /// exception. It is sent only while its answer can still reach that caller
-    /// ([`RESPONSE_MARGIN`]).
+    /// treat it as possibly applied. A newPayload or forkchoiceUpdated with a caller
+    /// `grpc-timeout` is the exception. It is sent only while its answer can still reach that
+    /// caller ([`RESPONSE_MARGIN`]).
     pub request_timeout: Duration,
     /// [`Limits::request_timeout`] for forkchoiceUpdated alone
     /// ([`FORKCHOICE_UPDATED_REQUEST_TIMEOUT`]). A caller's deadline is the shorter of its
@@ -1504,19 +1516,23 @@ mod tests {
         }
     }
 
-    /// A forkchoiceUpdated for a caller that waits until `caller` may be sent until its EL wait
-    /// and [`RESPONSE_MARGIN`] would end there. For a 10 s caller and an 8 s EL wait, that is 1.5 s
-    /// after the request came. A caller that waits less than that has a send-by already past.
+    /// A call for a caller that waits until `caller` may be sent until its EL wait and
+    /// [`RESPONSE_MARGIN`] would end there. For a 10 s caller and an 8 s EL wait
+    /// (forkchoiceUpdated), that is 1.5 s after the request came. So it is for an 8 s caller and
+    /// a 6 s EL wait (newPayload). A caller that waits less than that has a send-by already past.
     #[test]
-    fn a_forkchoice_send_by_leaves_the_el_wait_and_the_margin_inside_the_caller_wait() {
+    fn a_send_by_leaves_the_el_wait_and_the_margin_inside_the_caller_wait() {
         let now = Instant::now();
-        let (wait, el) = (Duration::from_secs(10), Duration::from_secs(8));
-        assert_eq!(
-            forkchoice_send_by(now + wait, el),
-            now + Duration::from_millis(1500)
-        );
-        let short = forkchoice_send_by(now + Duration::from_millis(300), el);
-        assert!(short <= Instant::now(), "{short:?}");
+        let secs = Duration::from_secs;
+        for (wait, el) in [(secs(10), secs(8)), (secs(8), secs(6))] {
+            assert_eq!(
+                caller_send_by(now + wait, el),
+                now + Duration::from_millis(1500),
+                "{wait:?} {el:?}"
+            );
+            let short = caller_send_by(now + Duration::from_millis(300), el);
+            assert!(short <= Instant::now(), "{short:?}");
+        }
     }
 
     /// execution-apis timeouts: newPayloadV5 6 s (amsterdam.md), newPayloadV4 8 s (prague.md),

@@ -8,7 +8,7 @@
 use cl_chain::core::DEFAULT_ENGINE_TIMEOUT;
 use cl_chain::engine::client::{
     new_payload_json, EngineSeq, NewPayloadClient, NewPayloadMetrics, MAX_NEW_PAYLOAD_JSON_BYTES,
-    NEW_PAYLOAD_V5_TIMEOUT,
+    NEW_PAYLOAD_CALL_TIMEOUT, NEW_PAYLOAD_V5_TIMEOUT,
 };
 use cl_chain::engine::verdict::{self, ElVerdict, ExecutionStatus, ExecutionStatuses, Reason};
 use consensus_types::gloas::{
@@ -587,9 +587,9 @@ fn status_of(kind: Kind) -> Option<pb::PayloadStatus> {
     })
 }
 
-/// The client's wait for one call, connection included, as a number: 8 s. It is cl-engine's
-/// wait for the EL, its 0.5 s margin, and 1.5 s that a call may wait in cl-engine's queue. The
-/// chain core waits as long ([`DEFAULT_ENGINE_TIMEOUT`]).
+/// The client's wait for one call, connection included, as a number: [`NEW_PAYLOAD_CALL_TIMEOUT`]
+/// must be 8 s. It is cl-engine's wait for the EL, its 0.5 s margin, and 1.5 s that a call may
+/// wait in cl-engine's queue. The chain core waits as long ([`DEFAULT_ENGINE_TIMEOUT`]).
 const CLIENT_WAIT: Duration = Duration::from_secs(8);
 /// cl-engine's wait for the EL on `engine_newPayloadV5` (`amsterdam.md`), as a number:
 /// [`NEW_PAYLOAD_V5_TIMEOUT`] must be 6 s.
@@ -678,6 +678,7 @@ async fn verdict_at(
 #[tokio::test(start_paused = true)]
 async fn timeout_never_valid() {
     assert_eq!(NEW_PAYLOAD_V5_TIMEOUT, ENGINE_WAIT);
+    assert_eq!(NEW_PAYLOAD_CALL_TIMEOUT, CLIENT_WAIT);
     assert_eq!(DEFAULT_ENGINE_TIMEOUT, CLIENT_WAIT);
     let _frozen = freeze();
     let s = setup();
@@ -693,9 +694,7 @@ async fn timeout_never_valid() {
 
     let block = block(2, 1);
     let engine_timeout = Reason::Engine(pb::EngineErrorKind::Timeout as i32);
-    // The client's wait ends with its own timer or with tonic's timer for the request's
-    // `grpc-timeout`. Both are set for the same moment.
-    let out_of_time = vec![Reason::Timeout, Reason::Rpc(Code::Cancelled)];
+    let out_of_time = vec![Reason::Timeout];
     let unverified = [
         // cl-engine's wait for the EL ran out at 6 s.
         (
@@ -787,10 +786,12 @@ async fn the_new_payload_request_carries_the_clients_wait_as_its_grpc_timeout() 
     }
 }
 
-/// One newPayload call has three waits, and they end in this order. cl-engine's wait for the EL
+/// One newPayload call has four waits, and they end in this order. cl-engine's wait for the EL
 /// ends first, with its margin for the trip back (cl-chain's copy of the EL wait is
-/// cl-engine's own). So a call cl-engine sends can be answered while the chain core still
-/// waits. The core's wait ends next. cl-engine's request deadline for newPayload ends last.
+/// cl-engine's own). The client's wait ends next. It goes out as the request's `grpc-timeout`,
+/// and cl-engine sends a queued call only if the EL wait and its margin fit inside it. The chain
+/// core's wait is not shorter, or it would cut off a call that cl-engine sent in time.
+/// cl-engine's request deadline for newPayload ends last.
 #[test]
 fn the_waits_on_a_new_payload_call_end_in_order() {
     assert_eq!(
@@ -802,9 +803,14 @@ fn the_waits_on_a_new_payload_call_end_in_order() {
     let request_deadline = cl_engine::server::Limits::default().request_timeout;
     let fits = cl_engine::client::NEW_PAYLOAD_V5_TIMEOUT + cl_engine::server::RESPONSE_MARGIN;
     assert!(
-        fits < DEFAULT_ENGINE_TIMEOUT,
-        "the EL wait and cl-engine's margin ({fits:?}) must fit inside the core's wait \
-         ({DEFAULT_ENGINE_TIMEOUT:?}), or cl-engine never sends the call"
+        fits < NEW_PAYLOAD_CALL_TIMEOUT,
+        "the EL wait and cl-engine's margin ({fits:?}) must fit inside the client's wait \
+         ({NEW_PAYLOAD_CALL_TIMEOUT:?}), its grpc-timeout, or cl-engine never sends the call"
+    );
+    assert!(
+        NEW_PAYLOAD_CALL_TIMEOUT <= DEFAULT_ENGINE_TIMEOUT,
+        "the core's wait ({DEFAULT_ENGINE_TIMEOUT:?}) must not cut off the client's \
+         ({NEW_PAYLOAD_CALL_TIMEOUT:?})"
     );
     assert!(
         DEFAULT_ENGINE_TIMEOUT < request_deadline,
