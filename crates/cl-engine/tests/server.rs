@@ -1640,6 +1640,122 @@ async fn a_forkchoice_updated_is_sent_only_if_its_caller_waits_past_8_5_s() {
     assert_eq!(sent(&running.mock), [FORKCHOICE_UPDATED_V4]);
 }
 
+/// cl-chain's wait for a newPayload answer (its `NEW_PAYLOAD_CALL_TIMEOUT`), sent as the
+/// request's `grpc-timeout`.
+const NEW_PAYLOAD_SENDER_WAIT: Duration = Duration::from_secs(8);
+
+/// How long the EL takes to answer a newPayload sent just before its send-by: just under
+/// newPayloadV5's 6 s EL wait.
+const SLOW_VALID: Duration = Duration::from_millis(5900);
+
+/// A newPayload on its own connection to `path`, as cl-chain sends it. Its params are `[seq]`,
+/// so the EL sees its `seq`. Its `grpc-timeout` is `wait` when given. The task returns the
+/// answer and when it came.
+async fn timed_new_payload(
+    path: &Path,
+    seq: u64,
+    wait: Option<Duration>,
+) -> JoinHandle<(Result<pb::NewPayloadResponse, Status>, tokio::time::Instant)> {
+    let mut client = EngineServiceClient::new(channel(path).await);
+    let mut request = tonic::Request::new(new_payload(seq, format!("[{seq}]").into_bytes()));
+    if let Some(wait) = wait {
+        request.set_timeout(wait);
+    }
+    tokio::spawn(async move {
+        let answer = client
+            .new_payload(request)
+            .await
+            .map(tonic::Response::into_inner);
+        (answer, tokio::time::Instant::now())
+    })
+}
+
+/// The `seq` of each newPayload that reached the EL, from its params.
+fn new_payload_seqs(mock: &MockEl) -> Vec<Option<u64>> {
+    mock.seen()
+        .into_iter()
+        .filter(|seen| seen.method == NEW_PAYLOAD_V5)
+        .map(|seen| seen.seq)
+        .collect()
+}
+
+/// A newPayload whose caller waits 8 s may be sent for 1.5 s after it comes. That is 8 s less
+/// its 6 s EL wait and the 0.5 s margin. Behind a forkchoiceUpdated held for 1.4 s, it is sent.
+/// The EL takes 5.9 s, and its answer still comes back inside the caller's wait. Behind one held
+/// for 1.6 s, it is answered `TIMEOUT` at 1.5 s and never sent. The queue then moves on: the
+/// next newPayload is the one the EL sees.
+#[tokio::test(start_paused = true)]
+async fn a_new_payload_with_an_8_s_wait_is_sent_only_in_its_first_1_5_s() {
+    let _frozen = freeze();
+    let ms = Duration::from_millis;
+    let in_time = start(acl(me(), &[NEW_PAYLOAD, FORKCHOICE]), Limits::default()).await;
+    let too_late = start(acl(me(), &[NEW_PAYLOAD, FORKCHOICE]), Limits::default()).await;
+    in_time
+        .mock
+        .set_method_delay(FORKCHOICE_UPDATED_V4, ms(1400));
+    too_late
+        .mock
+        .set_method_delay(FORKCHOICE_UPDATED_V4, ms(1600));
+    for running in [&in_time, &too_late] {
+        running.mock.set_method_delay(NEW_PAYLOAD_V5, SLOW_VALID);
+        // The forkchoiceUpdated takes it. A newPayload with nothing pushed is answered VALID.
+        running.mock.push_result(forkchoice_valid());
+    }
+
+    let started = tokio::time::Instant::now();
+    let busy = [
+        queued_forkchoice_updated(&in_time.path, 1, None).await,
+        queued_forkchoice_updated(&too_late.path, 1, None).await,
+    ];
+    reached(&in_time.mock, FORKCHOICE_UPDATED_V4).await;
+    reached(&too_late.mock, FORKCHOICE_UPDATED_V4).await;
+    let sent_in_time = timed_new_payload(&in_time.path, 2, Some(NEW_PAYLOAD_SENDER_WAIT)).await;
+    let unsent = timed_new_payload(&too_late.path, 2, Some(NEW_PAYLOAD_SENDER_WAIT)).await;
+    queued(&in_time, 1).await;
+    queued(&too_late, 1).await;
+
+    tokio::time::advance(ms(1400)).await;
+    reached(&in_time.mock, NEW_PAYLOAD_V5).await;
+    assert!(!unsent.is_finished(), "answered before its send-by");
+
+    tokio::time::advance(ms(100)).await;
+    let (answer, at) = finished(unsent, "not answered at 1.5 s behind a 1.6 s hold").await;
+    let reply = answer.expect("cl-engine answers the held newPayload");
+    assert!(reply.status.is_none(), "{reply:?}");
+    assert_eq!(
+        reply.error.map(|error| error.kind),
+        Some(pb::EngineErrorKind::Timeout as i32)
+    );
+    assert_eq!(at - started, ms(1500));
+
+    tokio::time::advance(ms(100)).await;
+    for busy in busy {
+        let (answer, _) = finished(busy, "the forkchoiceUpdated ahead was not answered").await;
+        answer.expect("the forkchoiceUpdated ahead is answered");
+    }
+    // The queue has moved past seq 2: the next newPayload goes out at once.
+    let next = timed_new_payload(&too_late.path, 3, None).await;
+    reached(&too_late.mock, NEW_PAYLOAD_V5).await;
+    assert_eq!(
+        new_payload_seqs(&too_late.mock),
+        [Some(3)],
+        "the newPayload behind a 1.6 s hold went to the EL"
+    );
+
+    tokio::time::advance(SLOW_VALID - ms(200)).await;
+    let (answer, at) = finished(sent_in_time, "not answered after a 1.4 s hold").await;
+    let reply = answer.expect("the EL's answer reaches the caller");
+    assert!(reply.error.is_none(), "{:?}", reply.error);
+    assert_eq!(
+        reply.status.map(|status| status.status),
+        Some(pb::PayloadStatusKind::Valid as i32)
+    );
+    assert_eq!(at - started, ms(1400) + SLOW_VALID);
+    assert!(at - started < NEW_PAYLOAD_SENDER_WAIT, "{:?}", at - started);
+    assert_eq!(new_payload_seqs(&in_time.mock), [Some(2)]);
+    next.abort();
+}
+
 const FORKCHOICE_GATED: &str = "/ethswarm.engine.v1.EngineService/ForkchoiceUpdatedGated";
 
 /// The caller's side of a `ForkchoiceUpdatedGated` stream, past cl-engine's hello.
