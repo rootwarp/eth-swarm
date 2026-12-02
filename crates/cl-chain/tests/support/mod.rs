@@ -21,8 +21,9 @@ use network_config::ChainConfig;
 use ssz::Decode;
 use ssz_types::{FixedVector, ProgressiveVariableList, VariableList};
 use state_transition::accessors::get_domain;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use testkit::anchor::fixtures::{pinned_export, AnchorFiles};
 use testkit::anchor::load_anchor;
 use tokio::runtime::Handle;
@@ -175,8 +176,8 @@ impl PayloadVerified for ChainCore<Minimal> {
     }
 }
 
-/// The core of `ChainCore::from_anchor`, with [`VERIFY_TIMEOUT`], no payload gate and no
-/// verified payload.
+/// The core of `ChainCore::from_anchor`, with [`VERIFY_TIMEOUT`], [`slot_start_clock`], no
+/// payload gate and no verified payload.
 pub fn anchored() -> Fixture {
     let pinned = pinned_export().expect("the pinned export must open");
     let dir = tempfile::tempdir().unwrap();
@@ -193,9 +194,12 @@ pub fn anchored() -> Fixture {
         payload_status: PayloadStatus::Empty,
     };
     let (state, block) = loaded.into_parts();
+    let genesis_ms = u128::from(state.genesis_time) * 1000;
+    let slot_ms = u128::from(pinned.config.slot_duration_ms());
     let core = ChainCore::from_anchor(state, block, pinned.config.clone())
         .expect("the anchor must install")
-        .with_verify_timeout(VERIFY_TIMEOUT);
+        .with_verify_timeout(VERIFY_TIMEOUT)
+        .with_clock(slot_start_clock(genesis_ms, slot_ms));
     assert_eq!(core.head(), anchor, "the head must be the anchor");
     Fixture {
         core,
@@ -322,6 +326,55 @@ pub fn some_envelope(f: &Fixture) -> SignedExecutionPayloadEnvelope<Minimal> {
 /// A clock that always reads `unix_ms`.
 pub fn clock_at(unix_ms: u128) -> UnixClock {
     Arc::new(move || unix_ms)
+}
+
+/// The system clock held at the start of its slot, on a chain whose genesis is `genesis_ms`
+/// (Unix milliseconds) with slots of `slot_ms`: it moves one whole slot at a time. The core
+/// waits for cl-verify only until the next slot start of its clock, so on the system clock a
+/// test would get a wait that depends on when it runs. This clock always leaves the whole slot.
+/// It is as far past the genesis of the fixture as the system clock.
+pub fn slot_start_clock(genesis_ms: u128, slot_ms: u128) -> UnixClock {
+    Arc::new(move || {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |since| since.as_millis());
+        let since = now.saturating_sub(genesis_ms);
+        genesis_ms + since - since % slot_ms
+    })
+}
+
+/// A clock that reads `unix_ms` now and moves with the Tokio clock of the current runtime: on a
+/// paused clock, `tokio::time::advance` moves it too. Must be called within a Tokio runtime.
+pub fn tokio_clock(unix_ms: u128) -> UnixClock {
+    let runtime = Handle::current();
+    let start = Instant::now();
+    Arc::new(move || {
+        let _context = runtime.enter();
+        unix_ms + Instant::now().duration_since(start).as_millis()
+    })
+}
+
+/// A test clock that the test sets, in Unix milliseconds.
+#[derive(Clone)]
+pub struct SetClock(Arc<AtomicU64>);
+
+impl SetClock {
+    /// A clock at `unix_ms`.
+    pub fn at(unix_ms: u128) -> Self {
+        Self(Arc::new(AtomicU64::new(u64::try_from(unix_ms).unwrap())))
+    }
+
+    /// Moves the clock to `unix_ms`.
+    pub fn set(&self, unix_ms: u128) {
+        self.0
+            .store(u64::try_from(unix_ms).unwrap(), Ordering::SeqCst);
+    }
+
+    /// The clock for the core.
+    pub fn clock(&self) -> UnixClock {
+        let ms = Arc::clone(&self.0);
+        Arc::new(move || u128::from(ms.load(Ordering::SeqCst)))
+    }
 }
 
 /// The start of slot `slot` of the fixture chain, in Unix milliseconds.
