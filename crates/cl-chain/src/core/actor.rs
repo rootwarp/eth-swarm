@@ -336,6 +336,10 @@ pub const DEFAULT_ENGINE_TIMEOUT: Duration = NEW_PAYLOAD_CALL_TIMEOUT;
 /// on a payload that is not verified.
 pub const MAX_HELD_BLOCKS: usize = 16;
 
+/// The most blocks of one proposer at one slot that wait for the verdict of a newPayload call,
+/// across all calls \[est\].
+pub const MAX_HELD_BLOCKS_PER_PROPOSER_PER_SLOT: usize = 2;
+
 /// The most newPayload calls that are out at once \[est\]: more than a live chain needs, and a
 /// bound on the payloads the calls keep while the EL is slow. Past it, an envelope is IGNORE
 /// before its signature goes to cl-verify, and it can come again. The channel of the verdicts has
