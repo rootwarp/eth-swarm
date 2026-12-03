@@ -268,9 +268,9 @@
 //! Then the payload is verified, the store ticks to the wall clock, the head and its
 //! forkchoiceUpdated follow in the same turn, and only then does the envelope get its answer. If
 //! that tick sets the EL contradiction (see [Fork choice](#fork-choice)), the envelope is IGNORE.
-//! If it finalizes past the block and the store drops the block, the envelope is IGNORE too, and
-//! the verdict stays recorded. The caller of the envelope can have stopped waiting: the verdict is
-//! applied all the same.
+//! If it finalizes a checkpoint that the block does not descend from, the envelope is IGNORE too,
+//! also while the store still holds the block, and the verdict stays recorded. The caller of the
+//! envelope can have stopped waiting: the verdict is applied all the same.
 //!
 //! A block whose bid builds on the FULL payload of a block whose call is out (the bid
 //! `parent_block_hash` is the payload of that call) waits for that verdict, as parent payload
@@ -339,10 +339,11 @@ use consensus_types::primitives::{BLSPubkey, Epoch, Hash32, Root, Slot, Validato
 use consensus_types::signing::DOMAIN_BEACON_PROPOSER;
 use ethswarm_proto::verify::BlsSet;
 use fork_choice::{
-    get_current_slot, get_forkchoice_store, get_head, insert_verified_payload, invalidate_payloads,
-    is_justified_on_invalid_payload, is_payload_verified, on_block, on_execution_payload_envelope,
-    on_tick_unpruned, prune_after_tick, store_target_checkpoint_state, DataAvailabilityCheck,
-    EnvelopeError, PayloadImport, StateProvider, Store,
+    get_checkpoint_block, get_current_slot, get_forkchoice_store, get_head,
+    insert_verified_payload, invalidate_payloads, is_justified_on_invalid_payload,
+    is_payload_verified, on_block, on_execution_payload_envelope, on_tick_unpruned,
+    prune_after_tick, store_target_checkpoint_state, DataAvailabilityCheck, EnvelopeError,
+    PayloadImport, StateProvider, Store,
 };
 use network_config::ChainConfig;
 use state_transition::accessors::get_domain;
@@ -1197,10 +1198,10 @@ impl<E: Preset> ChainCore<E> {
         if self.statuses.el_contradiction() {
             return Outcome::Ignored(EL_CONTRADICTION.into());
         }
-        // It can also move finality past the block, and its prune then drops the block. The gossip
-        // rule ignores an envelope of a block before the finalized slot.
-        if self.store.block(root).is_none() {
-            return Outcome::Ignored(format!("finality dropped block {root}"));
+        // It can also finalize a chain without the block, and then the payload does not count. The
+        // store can still hold the block: its prune can wait.
+        if !on_finalized_chain(&self.store, root) {
+            return Outcome::Ignored(format!("block {root} is not on the finalized chain"));
         }
         Outcome::PayloadVerified { block_root: root }
     }
@@ -1895,6 +1896,13 @@ fn pre_state<'a, E: Preset>(
     root: &Root,
 ) -> Option<&'a BeaconState<E>> {
     snapshots.peek(root).or_else(|| store.block_state(*root))
+}
+
+/// `true` if `store` holds block `root` and it descends from the finalized checkpoint: the check of
+/// `insert_verified_payload`.
+fn on_finalized_chain<E: Preset>(store: &Store<E>, root: Root) -> bool {
+    let finalized = store.finalized_checkpoint();
+    get_checkpoint_block(store, root, finalized.epoch) == Ok(finalized.root)
 }
 
 /// `get_head` of `store`, with the slot and the state root of its block.
