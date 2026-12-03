@@ -2241,8 +2241,8 @@ async fn an_unsent_envelope_records_nothing() {
 // ---------------------------------------------------------------------------------------------
 // The blocks that the core refuses before they take a place.
 
-/// `core` answers each of `blocks` at once with the outcome of `answers`, with no VerifyBls call. It
-/// keeps no refusal of them. They name the payload of `envelope`, and they come two times:
+/// `core` answers each of `blocks` at once with the outcome of `answers`, with no VerifyBls call.
+/// It keeps no refusal of them. They name the payload of `envelope`, and they come two times:
 /// - while the newPayload call of `envelope` is out;
 /// - after that call ends with no verdict.
 async fn refuses_at_once(
@@ -2309,10 +2309,10 @@ async fn a_block_up_to_the_slot_of_its_parent_is_invalid_before_verify_bls() {
     .await;
 }
 
-/// A block at the first slot of the finalized epoch is IGNORE at once, with no VerifyBls call. So is
-/// a block of another proposer at that slot: the gossip rules ignore an old block before they read
-/// its proposer. A block one slot later waits for the call of the payload of its parent `p`, and it
-/// commits after VALID. A test seam makes `p` the finalized block of epoch 1.
+/// A block at the first slot of the finalized epoch is IGNORE at once, with no VerifyBls call. So
+/// is a block of another proposer at that slot: the gossip rules ignore an old block before they
+/// read its proposer. A block one slot later waits for the call of the payload of its parent `p`,
+/// and it commits after VALID. A test seam makes `p` the finalized block of epoch 1.
 #[tokio::test(start_paused = true)]
 async fn a_block_up_to_the_finalized_slot_is_ignored_before_verify_bls() {
     let f = fixture();

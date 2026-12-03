@@ -9,9 +9,9 @@
 //! IGNOREs it. The verdict of a newPayload call that ran off the core comes first, then the tick of
 //! a slot start (see [Fork choice](#fork-choice)), then the blocks that waited for a verdict (see
 //! [Envelope import](#envelope-import)). When more than one queue holds an item, the thread serves
-//! block import first, then envelope, then gossip commit. Once each sender is gone, the thread still
-//! applies the verdicts of the calls out, and imports the blocks that waited for them, before it
-//! returns.
+//! block import first, then envelope, then gossip commit. Once each sender is gone, the thread
+//! still applies the verdicts of the calls out, and imports the blocks that waited for them, before
+//! it returns.
 //!
 //! A block import first takes its deadline: the time of [`ChainCore::with_verify_timeout`]
 //! ([`DEFAULT_VERIFY_TIMEOUT`] if not set) from the start of the import, or the next slot start
@@ -126,19 +126,19 @@
 //! checkpoint that `get_head` reads (`store_target_checkpoint_state`, with the real
 //! `process_slots`).
 //!
-//! At each slot start of the wall clock, and after a commit, an envelope import, a payload that left
-//! the store, or a refusal of the store after the tick of an import (the tick can move the
-//! checkpoints or the head), the head is `get_head` of the store. The store ticks to the wall clock first, with the checks of the tick of
-//! an import. So the head follows the time of that turn, not of the last block import, and a
-//! proposer boost of an earlier slot has no weight in it. A new finalized checkpoint prunes the
-//! EL's verdicts at the bid `parent_block_hash` of the finalized block, the `finalizedBlockHash` of
-//! a forkchoiceUpdated ([`ExecutionStatuses::prune_finalized`]; nothing if the store has no such
-//! block). With a sink ([`ChainCore::with_forkchoice_sink`]) the core sends the forkchoiceUpdated
-//! arguments of the head ([`forkchoice_args`]) when they differ from the last ones it sent. If that
-//! tick or `get_head` fails, the head stays and no forkchoiceUpdated is sent, also when the safe or
-//! the finalized checkpoint moved: the old head with the new safe or finalized hash is no fork
-//! choice of the store. The last arguments sent stay as they were. The prune at finality still
-//! runs, as it reads only the finalized checkpoint.
+//! At each slot start of the wall clock, and after a commit, an envelope import, a payload that
+//! left the store, or a refusal of the store after the tick of an import (the tick can move the
+//! checkpoints or the head), the head is `get_head` of the store. The store ticks to the wall clock
+//! first, with the checks of the tick of an import. So the head follows the time of that turn, not
+//! of the last block import, and a proposer boost of an earlier slot has no weight in it. A new
+//! finalized checkpoint prunes the EL's verdicts at the bid `parent_block_hash` of the finalized
+//! block, the `finalizedBlockHash` of a forkchoiceUpdated ([`ExecutionStatuses::prune_finalized`];
+//! nothing if the store has no such block). With a sink ([`ChainCore::with_forkchoice_sink`]) the
+//! core sends the forkchoiceUpdated arguments of the head ([`forkchoice_args`]) when they differ
+//! from the last ones it sent. If that tick or `get_head` fails, the head stays and no
+//! forkchoiceUpdated is sent, also when the safe or the finalized checkpoint moved: the old head
+//! with the new safe or finalized hash is no fork choice of the store. The last arguments sent stay
+//! as they were. The prune at finality still runs, as it reads only the finalized checkpoint.
 //!
 //! The tick of a slot start needs no item, so the head loses the proposer boost of the last slot
 //! also when no block comes. It is at most one in each slot, so it comes before the queues: a queue
@@ -264,9 +264,9 @@
 //!
 //! Then the payload is verified, the store ticks to the wall clock, the head and its
 //! forkchoiceUpdated follow in the same turn, and only then does the envelope get its answer. If
-//! that tick sets the EL contradiction (see [Fork choice](#fork-choice)), the envelope is IGNORE. If
-//! it finalizes past the block and the store drops the block, the envelope is IGNORE too, and the
-//! verdict stays recorded. The caller of the envelope can have stopped waiting: the verdict is
+//! that tick sets the EL contradiction (see [Fork choice](#fork-choice)), the envelope is IGNORE.
+//! If it finalizes past the block and the store drops the block, the envelope is IGNORE too, and
+//! the verdict stays recorded. The caller of the envelope can have stopped waiting: the verdict is
 //! applied all the same.
 //!
 //! A block whose bid builds on the FULL payload of a block whose call is out (the bid
@@ -1614,10 +1614,10 @@ impl<E: Preset> ChainCore<E> {
     }
 
     /// At a slot start, and after a commit, an envelope import, a payload that left the store or an
-    /// import that the store refused after its tick: the tick to the wall clock ([`Self::tick`]), the prune at
-    /// finality, the head and the forkchoiceUpdated (see [Fork choice](#fork-choice)). Nothing, no
-    /// tick either, while the EL contradiction is set, and no new head and no forkchoiceUpdated
-    /// while the tick or `get_head` fails.
+    /// import that the store refused after its tick: the tick to the wall clock ([`Self::tick`]),
+    /// the prune at finality, the head and the forkchoiceUpdated (see [Fork choice](#fork-choice)).
+    /// Nothing, no tick either, while the EL contradiction is set, and no new head and no
+    /// forkchoiceUpdated while the tick or `get_head` fails.
     fn refresh(&mut self) {
         if self.statuses.el_contradiction() {
             return;
