@@ -34,7 +34,9 @@
 //!   [Seen roots](#seen-roots)): IGNORE;
 //! - the block builds on the FULL payload of its parent (`get_parent_payload_status`: the bid's
 //!   `parent_block_hash` is the `block_hash` of the bid of the parent pre-state) and the fork
-//!   choice store has not verified that payload (`is_payload_verified`): IGNORE;
+//!   choice store has not verified that payload (`is_payload_verified`): IGNORE. If a newPayload
+//!   call is out for that payload, the block goes on to the check of its proposer signature, and
+//!   waits for the call after it, with no walk (see [Envelope import](#envelope-import));
 //! - the block slot is more than [`PRE_STATE_EPOCHS`] epochs of slots after the slot of the
 //!   parent pre-state: the far-parent path below, in place of the checks that follow here;
 //! - `proposer_index` is past the registry of the pre-state: INVALID, kept;
@@ -236,11 +238,13 @@
 //!
 //! A block whose bid builds on the FULL payload of a block whose call is out (the bid
 //! `parent_block_hash` is the payload of that call) waits for that verdict, as parent payload
-//! unknown, at most [`MAX_HELD_BLOCKS`] such blocks in all. It is neither answered nor refused
-//! meanwhile. After the verdict it goes through the block import again, in a turn of its own:
-//! after VALID, SYNCING or ACCEPTED it can commit, after INVALID or a timeout it is IGNORE,
-//! never REJECT. A block on a payload that is not verified and has no call out is IGNORE at
-//! once.
+//! unknown, once it passed the checks of a block import up to its proposer signature. So a block
+//! that its proposer did not sign takes no place. At most [`MAX_HELD_BLOCKS`] blocks wait in all,
+//! each block root once: a repeat, or a block past that, is IGNORE at once. A block that waits is
+//! neither answered nor refused meanwhile. After the verdict it goes through the block import
+//! again from the start, in a turn of its own: after VALID, SYNCING or ACCEPTED it can commit,
+//! after INVALID or a timeout it is IGNORE, never REJECT. A block on a payload that is not
+//! verified and has no call out is IGNORE at once.
 //!
 //! An imported envelope makes its block's payload verified (VALID, or SYNCING or ACCEPTED: the
 //! table keeps which). A refused one changes nothing but the record of a verdict the EL gave,
@@ -557,8 +561,8 @@ struct Call<E: Preset> {
     parent: Hash32,
     /// The answer channel of the envelope.
     reply: Reply,
-    /// The blocks on the FULL payload of the call, which wait for its verdict.
-    held: Vec<ImportItem<E>>,
+    /// The blocks on the FULL payload of the call, by block root, which wait for its verdict.
+    held: Vec<(Root, ImportItem<E>)>,
 }
 
 /// The verdict of the newPayload call of the envelope of block `root`.
@@ -916,9 +920,7 @@ impl<E: Preset> ChainCore<E> {
             match event {
                 Event::Landed(landed) => self.land(landed, turn, verifier, runtime),
                 Event::Item(Item::Import(item)) => {
-                    if let Some(item) = self.hold(item) {
-                        self.answer_import(item, turn, verifier, runtime);
-                    }
+                    self.answer_import(item, turn, verifier, runtime);
                 }
                 Event::Item(Item::Envelope(EnvelopeItem { envelope, reply })) => {
                     match self.import_envelope(&envelope, verifier, runtime) {
@@ -943,7 +945,7 @@ impl<E: Preset> ChainCore<E> {
         self.turns
     }
 
-    /// Imports the block of `item` and answers it in turn `turn`.
+    /// Imports the block of `item` and answers it in turn `turn`, or holds it.
     fn answer_import<V: BlsVerifier + 'static>(
         &mut self,
         item: ImportItem<E>,
@@ -951,31 +953,34 @@ impl<E: Preset> ChainCore<E> {
         verifier: &Arc<V>,
         runtime: &Handle,
     ) {
-        let outcome = self.import(&item.block, &item.reply, verifier, runtime);
-        answer(item.reply, turn, outcome);
+        let mut waits = None;
+        let outcome = self.import(&item.block, &item.reply, &mut waits, verifier, runtime);
+        let item = match waits {
+            Some(block_root) => self.hold(block_root, item),
+            None => Some(item),
+        };
+        if let Some(item) = item {
+            answer(item.reply, turn, outcome);
+        }
     }
 
-    /// Holds `item` if its block builds on the FULL payload of a block whose newPayload call is
-    /// out: the bid's `parent_block_hash` is the payload of that call. It waits for the verdict,
-    /// as parent payload unknown, and is tried again after it (see
-    /// [Envelope import](#envelope-import)). Else, past [`MAX_HELD_BLOCKS`], or once the EL
-    /// contradicted itself, it is given back.
-    fn hold(&mut self, item: ImportItem<E>) -> Option<ImportItem<E>> {
-        if self.statuses.el_contradiction() {
-            return Some(item);
+    /// Holds `item`, the block `block_root`, for the verdict of the newPayload call that is out
+    /// for the payload it builds on (see [Envelope import](#envelope-import)). It is given back if
+    /// that block waits already, or [`MAX_HELD_BLOCKS`] do. A block whose caller stopped waiting
+    /// is IGNORE after the verdict, so it loses its place here: the same block can come from
+    /// another caller.
+    fn hold(&mut self, block_root: Root, item: ImportItem<E>) -> Option<ImportItem<E>> {
+        let mut held = 0;
+        for call in self.calls.values_mut() {
+            call.held.retain(|(_, item)| !item.reply.is_closed());
+            if call.held.iter().any(|(root, _)| *root == block_root) {
+                return Some(item);
+            }
+            held += call.held.len();
         }
-        let held: usize = self.calls.values().map(|call| call.held.len()).sum();
-        let parent = item.block.message.parent_root;
-        let parent_hash = item
-            .block
-            .message
-            .body
-            .signed_execution_payload_bid
-            .message
-            .parent_block_hash;
-        match self.calls.get_mut(&parent) {
-            Some(call) if call.hash == parent_hash && held < MAX_HELD_BLOCKS => {
-                call.held.push(item);
+        match self.calls.get_mut(&item.block.message.parent_root) {
+            Some(call) if held < MAX_HELD_BLOCKS => {
+                call.held.push((block_root, item));
                 None
             }
             _ => Some(item),
@@ -1032,7 +1037,7 @@ impl<E: Preset> ChainCore<E> {
         let outcome = self.apply(landed.root, &call, &landed.verdict);
         // Applied also if the caller stopped waiting: the verdict is the EL's.
         answer(call.reply, turn, outcome);
-        for item in call.held {
+        for (_, item) in call.held {
             let turn = self.begin_turn();
             self.answer_import(item, turn, verifier, runtime);
         }
@@ -1080,11 +1085,14 @@ impl<E: Preset> ChainCore<E> {
     }
 
     /// Imports `block` and commits it only if it imports (see the module docs). `reply` is the
-    /// answer channel of the import: once it is closed, the import stops at the next check.
+    /// answer channel of the import: once it is closed, the import stops at the next check. Sets
+    /// `waits` to the block root if the block can wait for a newPayload call that is out: the
+    /// outcome is its answer only if it does not.
     fn import<V: BlsVerifier + 'static>(
         &mut self,
         block: &SignedBeaconBlock<E>,
         reply: &Reply,
+        waits: &mut Option<Root>,
         verifier: &Arc<V>,
         runtime: &Handle,
     ) -> Outcome {
@@ -1119,12 +1127,17 @@ impl<E: Preset> ChainCore<E> {
             return Outcome::Ignored(format!("no pre-state for the parent {parent}"));
         };
         // The store alone: `payload_verified` is `false` for a parent that the LRU dropped.
-        if bid.parent_block_hash == parent_state.latest_execution_payload_bid.block_hash
-            && !is_payload_verified(&self.store, parent)
-        {
-            return Outcome::Ignored(format!(
+        let unverified = bid.parent_block_hash
+            == parent_state.latest_execution_payload_bid.block_hash
+            && !is_payload_verified(&self.store, parent);
+        let ignored = || {
+            Outcome::Ignored(format!(
                 "the payload of the parent {parent} is not verified"
-            ));
+            ))
+        };
+        // With a call out for it, the block can wait, but only once its proposer signed it.
+        if unverified && !self.calls.contains_key(&parent) {
+            return ignored();
         }
         let verdict = |sets: Vec<BlsSet>| verify(runtime, verifier, sets, deadline);
         let slot = block.message.slot;
@@ -1152,6 +1165,10 @@ impl<E: Preset> ChainCore<E> {
             if let Some(stop) = signature_stop(&mut self.refused, block_root, block, reply, checked)
             {
                 return stop;
+            }
+            if unverified {
+                *waits = Some(block_root);
+                return ignored();
             }
             parent_state
         } else {
@@ -1199,6 +1216,10 @@ impl<E: Preset> ChainCore<E> {
             if let Some(stop) = signature_stop(&mut self.refused, block_root, block, reply, checked)
             {
                 return stop;
+            }
+            if unverified {
+                *waits = Some(block_root);
+                return ignored();
             }
             // The VerifyBls call can take up to the deadline: the slot of the walk is the slot of
             // the clock after it, so the block slot is checked again against that slot.

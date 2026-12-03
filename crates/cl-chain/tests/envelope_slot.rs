@@ -1230,6 +1230,35 @@ async fn a_block_waits_once_and_at_most_the_cap_of_blocks_wait() {
     assert!(!core.is_refused(&root(over)));
 }
 
+/// A block that waits loses its place once its caller stops waiting: the same block from another
+/// caller waits in its place, and commits after VALID.
+#[tokio::test(start_paused = true)]
+async fn a_block_whose_caller_left_waits_again_for_another_caller() {
+    let f = fixture();
+    let (p, post) = payload_block(&f, 0xa4, 1);
+    let (c, _) = full_child(&f, &p, &post, 0xa5);
+    let Fixture { core, config, .. } = f;
+    let verify = FakeVerify::new(Answer::Valid);
+    let core = commit_all(core, &[&p], &verify).await;
+    let _frozen = freeze();
+    let mut live = Live::start(core, &verify);
+    let mut answer = live.envelope(envelope_of(&p, &post, &config));
+    let call = live.call().await;
+    let mut gone = live.block(&c);
+    let mut gossip = live.gossip();
+    soon(&mut gossip, "a gossip item after the block").await;
+    waits(&mut gone, "the block");
+    drop(gone);
+    let mut again = live.block(&c);
+    let mut gossip = live.gossip();
+    soon(&mut gossip, "a gossip item after the block again").await;
+    waits(&mut again, "the block from another caller");
+    call.answer(ElVerdict::Valid);
+    assert_eq!(due(&mut answer, "the envelope").await, verified(&p));
+    assert_eq!(due(&mut again, "the block").await, committed(&c));
+    live.stop().await;
+}
+
 /// At most [`MAX_NEW_PAYLOAD_CALLS`] newPayload calls are out at once. Past them an envelope is
 /// IGNORE at once, with no VerifyBls call and no newPayload. Once a call lands, the envelope can
 /// come again, and its call starts.
