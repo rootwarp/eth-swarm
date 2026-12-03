@@ -200,6 +200,9 @@
 //!   later verdict on a descendant or a later fork-choice update;
 //! - a newPayload call is out for `beacon_block_root`, or for the envelope's
 //!   `payload.block_hash`: IGNORE, with no second VerifyBls call and no second newPayload;
+//! - [`MAX_NEW_PAYLOAD_CALLS`] newPayload calls are out: IGNORE, with no VerifyBls call and no
+//!   newPayload. This comes before the signature check, so it is no proof about the envelope,
+//!   which can come again once a call is back;
 //! - the block is not committed, or it has no pre-state in the LRU or else in the fork choice
 //!   store: IGNORE;
 //! - no data availability check ([`ChainCore::with_data_availability`]) or no engine
@@ -325,7 +328,10 @@ pub const DEFAULT_ENGINE_TIMEOUT: Duration = NEW_PAYLOAD_CALL_TIMEOUT;
 /// on a payload that is not verified.
 pub const MAX_HELD_BLOCKS: usize = 16;
 
-/// The most newPayload calls that are out at once \[est\].
+/// The most newPayload calls that are out at once \[est\]: more than a live chain needs, and a
+/// bound on the payloads the calls keep while the EL is slow. Past it, an envelope is IGNORE
+/// before its signature goes to cl-verify, and it can come again. The channel of the verdicts has
+/// room for as many.
 pub const MAX_NEW_PAYLOAD_CALLS: usize = 32;
 
 /// The most slots a block can be ahead of the slot of the wall clock: one slot of clock skew
@@ -578,7 +584,9 @@ struct Landed {
 struct Landing {
     root: Root,
     verdict: ElVerdict,
-    landed: mpsc::UnboundedSender<Landed>,
+    /// Taken by the drop. The room for the verdict is reserved before the call starts, so the
+    /// send never waits and never fails for want of room.
+    room: Option<mpsc::OwnedPermit<Landed>>,
 }
 
 impl Landing {
@@ -590,10 +598,12 @@ impl Landing {
 
 impl Drop for Landing {
     fn drop(&mut self) {
-        let _ = self.landed.send(Landed {
-            root: self.root,
-            verdict: self.verdict,
-        });
+        if let Some(room) = self.room.take() {
+            room.send(Landed {
+                root: self.root,
+                verdict: self.verdict,
+            });
+        }
     }
 }
 
@@ -603,6 +613,8 @@ struct Start<E: Preset> {
     /// `latest_execution_payload_bid` of the post-state of the block.
     bid: ExecutionPayloadBid<E>,
     engine: Arc<dyn NewPayload<E>>,
+    /// The room for its verdict: one of [`MAX_NEW_PAYLOAD_CALLS`].
+    room: mpsc::OwnedPermit<Landed>,
 }
 
 impl<E: Preset> CoreQueue<E> {
@@ -657,9 +669,9 @@ pub struct ChainCore<E: Preset> {
     /// The newPayload calls that are out, by `beacon_block_root` of their envelope.
     calls: HashMap<Root, Call<E>>,
     /// Where the task of a call sends its verdict ([`Landing`]).
-    landed: mpsc::UnboundedSender<Landed>,
+    landed: mpsc::Sender<Landed>,
     /// Where the core takes the verdicts.
-    landing: mpsc::UnboundedReceiver<Landed>,
+    landing: mpsc::Receiver<Landed>,
     clock: UnixClock,
     turns: u64,
     hooks: Hooks,
@@ -698,7 +710,7 @@ impl<E: Preset> ChainCore<E> {
         if let Some(bid) = bid_of(&store, &store.finalized_checkpoint().root) {
             statuses.prune_finalized(&bid.parent_block_hash);
         }
-        let (landed, landing) = mpsc::unbounded_channel();
+        let (landed, landing) = mpsc::channel(MAX_NEW_PAYLOAD_CALLS);
         Ok(Self {
             config,
             genesis_time: state.genesis_time,
@@ -1006,12 +1018,12 @@ impl<E: Preset> ChainCore<E> {
             held: Vec::new(),
         };
         self.calls.insert(root, call);
+        let Start { bid, engine, room } = start;
         let mut landing = Landing {
             root,
             verdict: ElVerdict::NotVerified(Reason::Timeout),
-            landed: self.landed.clone(),
+            room: Some(room),
         };
-        let Start { bid, engine } = start;
         let wait = self.engine_timeout;
         runtime.spawn(async move {
             let call = engine.new_payload(&envelope, &bid);
@@ -1366,6 +1378,12 @@ impl<E: Preset> ChainCore<E> {
                 "a newPayload call for block {root} or payload {hash} is out"
             )));
         }
+        // Given back if the import stops before its call starts.
+        let Ok(room) = self.landed.clone().try_reserve_owned() else {
+            return Err(Outcome::Ignored(format!(
+                "{MAX_NEW_PAYLOAD_CALLS} newPayload calls are out"
+            )));
+        };
         let committed = self.committed.contains(&root);
         let state = pre_state(&self.snapshots, &self.store, &root).filter(|_| committed);
         let Some(state) = state else {
@@ -1396,7 +1414,7 @@ impl<E: Preset> ChainCore<E> {
         let checked = on_execution_payload_envelope(&mut self.store, &hooks, signed);
         match (hooks.send.get(), checked) {
             // Each check before the engine passed.
-            (Some(true), _) => Ok(Start { bid, engine }),
+            (Some(true), _) => Ok(Start { bid, engine, room }),
             (Some(false), _) => Err(Outcome::Ignored(TIMEOUT_UNSENT.into())),
             // A block that fork choice no longer holds: no proof about the envelope.
             (
@@ -1820,7 +1838,7 @@ fn to_next_slot(now_ms: u128, genesis_time: u64, slot_ms: u64) -> Duration {
 /// The next event of the core: the verdict of a newPayload call first, then an item of `queue`
 /// while it is `open`. `None` once the queues are closed and empty.
 async fn next_event<E: Preset>(
-    landing: &mut mpsc::UnboundedReceiver<Landed>,
+    landing: &mut mpsc::Receiver<Landed>,
     queue: &mut CoreQueue<E>,
     open: bool,
 ) -> Option<Event<E>> {
