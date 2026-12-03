@@ -264,8 +264,10 @@
 //!
 //! Then the payload is verified, the store ticks to the wall clock, the head and its
 //! forkchoiceUpdated follow in the same turn, and only then does the envelope get its answer. If
-//! that tick sets the EL contradiction (see [Fork choice](#fork-choice)), the envelope is IGNORE.
-//! The caller of the envelope can have stopped waiting: the verdict is applied all the same.
+//! that tick sets the EL contradiction (see [Fork choice](#fork-choice)), the envelope is IGNORE. If
+//! it finalizes past the block and the store drops the block, the envelope is IGNORE too, and the
+//! verdict stays recorded. The caller of the envelope can have stopped waiting: the verdict is
+//! applied all the same.
 //!
 //! A block whose bid builds on the FULL payload of a block whose call is out (the bid
 //! `parent_block_hash` is the payload of that call) waits for that verdict, as parent payload
@@ -1175,6 +1177,7 @@ impl<E: Preset> ChainCore<E> {
         }
         // The store can have moved on while the call was out: a block that a prune dropped, or
         // that is no longer on the finalized chain, gets no payload.
+        // Before the tick below, so that the head of that tick counts the payload.
         if let Err(e) = insert_verified_payload(&mut self.store, root) {
             return Outcome::Ignored(refused(e));
         }
@@ -1184,6 +1187,11 @@ impl<E: Preset> ChainCore<E> {
         // That tick can set it, and then there is no head for the payload.
         if self.statuses.el_contradiction() {
             return Outcome::Ignored(EL_CONTRADICTION.into());
+        }
+        // It can also move finality past the block, and its prune then drops the block. The gossip
+        // rule ignores an envelope of a block before the finalized slot.
+        if self.store.block(root).is_none() {
+            return Outcome::Ignored(format!("finality dropped block {root}"));
         }
         Outcome::PayloadVerified { block_root: root }
     }
