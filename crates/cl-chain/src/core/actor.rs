@@ -36,8 +36,9 @@
 //! - the block builds on the FULL payload of its parent (`get_parent_payload_status`: the bid's
 //!   `parent_block_hash` is the `block_hash` of the bid of the parent pre-state) and the fork
 //!   choice store has not verified that payload (`is_payload_verified`): IGNORE. If a newPayload
-//!   call is out for that payload, the block goes on to the check of its proposer signature, and
-//!   waits for the call after it, with no walk (see [Envelope import](#envelope-import));
+//!   call is out for that payload and the block has a place to wait for it, the block goes on to
+//!   the check of its proposer signature, and waits for the call after it, with no walk (see
+//!   [Envelope import](#envelope-import));
 //! - the block slot is more than [`PRE_STATE_EPOCHS`] epochs of slots after the slot of the
 //!   parent pre-state: the far-parent path below, in place of the checks that follow here;
 //! - `proposer_index` is past the registry of the pre-state: INVALID, kept;
@@ -247,13 +248,18 @@
 //!
 //! A block whose bid builds on the FULL payload of a block whose call is out (the bid
 //! `parent_block_hash` is the payload of that call) waits for that verdict, as parent payload
-//! unknown, once it passed the checks of a block import up to its proposer signature. So a block
-//! that its proposer did not sign takes no place. Each block root waits once. At most
-//! [`MAX_HELD_BLOCKS_PER_PROPOSER_PER_SLOT`] blocks with the same slot and proposer index wait, so
-//! a proposer that equivocates takes no place of another one, and [`MAX_HELD_BLOCKS`] bounds the
-//! memory of all that wait. A repeat, or a block past one of the two, is IGNORE at once. A block
-//! that waits is neither answered nor refused meanwhile. After the verdict it goes through the
-//! block import again from the start, in a turn of its own after the other verdicts that landed
+//! unknown, once it passed the checks of a block import up to its proposer signature. Each block
+//! root waits once. At most [`MAX_HELD_BLOCKS_PER_PROPOSER_PER_SLOT`] blocks with the same slot and
+//! proposer index wait, so a proposer that equivocates takes no place of another one, and
+//! [`MAX_HELD_BLOCKS`] bounds the memory of all that wait. The order is:
+//!
+//! - the same block waits already, or one of the two bounds leaves it no place: IGNORE at once,
+//!   with no VerifyBls call. This reads the unsigned message, so it only refuses;
+//! - the proposer signature. Only a block that passes it takes its place: a block that its proposer
+//!   did not sign takes none.
+//!
+//! A block that waits is neither answered nor refused meanwhile. After the verdict it goes through
+//! the block import again from the start, in a turn of its own after the other verdicts that landed
 //! and before the queues: after VALID, SYNCING or ACCEPTED it can commit, after INVALID or a
 //! timeout it is IGNORE, never REJECT. A block on a payload that is not verified and has no call
 //! out is IGNORE at once.
@@ -472,14 +478,6 @@ impl Hooks {
 struct ImportItem<E: Preset> {
     block: Box<SignedBeaconBlock<E>>,
     reply: Reply,
-}
-
-impl<E: Preset> ImportItem<E> {
-    /// The slot and the proposer index of the block: what its place is counted for while it waits
-    /// for a newPayload call ([`MAX_HELD_BLOCKS_PER_PROPOSER_PER_SLOT`]).
-    fn proposal(&self) -> (Slot, ValidatorIndex) {
-        (self.block.message.slot, self.block.message.proposer_index)
-    }
 }
 
 /// An envelope to import, and where its answer goes.
@@ -1009,32 +1007,41 @@ impl<E: Preset> ChainCore<E> {
         }
     }
 
-    /// Holds `item`, the block `block_root`, for the verdict of the newPayload call that is out
-    /// for the payload it builds on (see [Envelope import](#envelope-import)). It is given back if
-    /// that block waits already, if [`MAX_HELD_BLOCKS_PER_PROPOSER_PER_SLOT`] blocks of its
-    /// proposer at its slot do, or if [`MAX_HELD_BLOCKS`] do in all. A block whose caller stopped
-    /// waiting is IGNORE after the verdict, so it loses its place here: the same block can come
-    /// from another caller.
-    fn hold(&mut self, block_root: Root, item: ImportItem<E>) -> Option<ImportItem<E>> {
+    /// `true` if the block `block_root` can wait for the verdict of a newPayload call: one is out
+    /// for the payload of its parent, the block does not wait already, and it has a place
+    /// ([`MAX_HELD_BLOCKS_PER_PROPOSER_PER_SLOT`], [`MAX_HELD_BLOCKS`]). A block whose caller stopped
+    /// waiting is IGNORE after the verdict, so it has no place here: the same block can come from
+    /// another caller.
+    fn can_wait(&self, block_root: Root, block: &SignedBeaconBlock<E>) -> bool {
         let (mut held, mut of_proposer) = (0, 0);
+        for (root, item) in self.calls.values().flat_map(|call| &call.held) {
+            if item.reply.is_closed() {
+                continue;
+            }
+            if *root == block_root {
+                return false;
+            }
+            held += 1;
+            of_proposer += usize::from(proposal(&item.block) == proposal(block));
+        }
+        self.calls.contains_key(&block.message.parent_root)
+            && of_proposer < MAX_HELD_BLOCKS_PER_PROPOSER_PER_SLOT
+            && held < MAX_HELD_BLOCKS
+    }
+
+    /// Holds `item`, the block `block_root`, for the verdict of the newPayload call that is out
+    /// for the payload it builds on (see [Envelope import](#envelope-import)). Its import found a
+    /// place for it ([`Self::can_wait`]) and then its proposer signature valid. Only this thread
+    /// takes places, so that place is still free. `item` is given back if no such call is out.
+    fn hold(&mut self, block_root: Root, item: ImportItem<E>) -> Option<ImportItem<E>> {
         for call in self.calls.values_mut() {
             call.held.retain(|(_, item)| !item.reply.is_closed());
-            for (root, other) in &call.held {
-                if *root == block_root {
-                    return Some(item);
-                }
-                held += 1;
-                of_proposer += usize::from(other.proposal() == item.proposal());
-            }
         }
-        let place = of_proposer < MAX_HELD_BLOCKS_PER_PROPOSER_PER_SLOT && held < MAX_HELD_BLOCKS;
-        match self.calls.get_mut(&item.block.message.parent_root) {
-            Some(call) if place => {
-                call.held.push((block_root, item));
-                None
-            }
-            _ => Some(item),
-        }
+        let Some(call) = self.calls.get_mut(&item.block.message.parent_root) else {
+            return Some(item);
+        };
+        call.held.push((block_root, item));
+        None
     }
 
     /// Starts the newPayload call of `signed` off the core thread (see
@@ -1178,8 +1185,9 @@ impl<E: Preset> ChainCore<E> {
                 "the payload of the parent {parent} is not verified"
             ))
         };
-        // With a call out for it, the block can wait, but only once its proposer signed it.
-        if unverified && !self.calls.contains_key(&parent) {
+        // With a call out for it, the block can wait, but it takes its place only once its
+        // proposer signed it. A block that has no place costs no VerifyBls call.
+        if unverified && !self.can_wait(block_root, block) {
             return ignored();
         }
         let verdict = |sets: Vec<BlsSet>| verify(runtime, verifier, sets, deadline);
@@ -1787,6 +1795,12 @@ impl<E: Preset> ForkchoiceView for View<'_, E> {
     fn justified_root(&self) -> Root {
         self.store.justified_checkpoint().root
     }
+}
+
+/// The slot and the proposer index of `block`: what its place is counted for while it waits for a
+/// newPayload call ([`MAX_HELD_BLOCKS_PER_PROPOSER_PER_SLOT`]).
+fn proposal<E: Preset>(block: &SignedBeaconBlock<E>) -> (Slot, ValidatorIndex) {
+    (block.message.slot, block.message.proposer_index)
 }
 
 /// `true` if validator `index` is in the registry of `state`.
