@@ -6,11 +6,12 @@
 //! it onto one dedicated OS thread, the only mutator of that state. The thread serves the
 //! queues of [`queue`] until each sender is gone, and then returns the core. Each queue is
 //! bounded: an item for a full queue is refused at once ([`SubmitError::Full`]), and the caller
-//! IGNOREs it. The verdict of a newPayload call that ran off the core comes first, then the
-//! blocks that waited for one (see [Envelope import](#envelope-import)). When more than one queue
-//! holds an item, the thread serves block import first, then envelope, then gossip commit. Once
-//! each sender is gone, the thread still applies the verdicts of the calls out, and imports the
-//! blocks that waited for them, before it returns.
+//! IGNOREs it. The verdict of a newPayload call that ran off the core comes first, then the tick of
+//! a slot start (see [Fork choice](#fork-choice)), then the blocks that waited for a verdict (see
+//! [Envelope import](#envelope-import)). When more than one queue holds an item, the thread serves
+//! block import first, then envelope, then gossip commit. Once each sender is gone, the thread still
+//! applies the verdicts of the calls out, and imports the blocks that waited for them, before it
+//! returns.
 //!
 //! A block import first takes its deadline: the time of [`ChainCore::with_verify_timeout`]
 //! ([`DEFAULT_VERIFY_TIMEOUT`] if not set) from the start of the import, or the next slot start
@@ -125,9 +126,9 @@
 //! checkpoint that `get_head` reads (`store_target_checkpoint_state`, with the real
 //! `process_slots`).
 //!
-//! After a commit, an envelope import, a payload that left the store, or a refusal of the store
-//! after the tick of an import (the tick can move the checkpoints or the head), the head is
-//! `get_head` of the store. The store ticks to the wall clock first, with the checks of the tick of
+//! At each slot start of the wall clock, and after a commit, an envelope import, a payload that left
+//! the store, or a refusal of the store after the tick of an import (the tick can move the
+//! checkpoints or the head), the head is `get_head` of the store. The store ticks to the wall clock first, with the checks of the tick of
 //! an import. So the head follows the time of that turn, not of the last block import, and a
 //! proposer boost of an earlier slot has no weight in it. A new finalized checkpoint prunes the
 //! EL's verdicts at the bid `parent_block_hash` of the finalized block, the `finalizedBlockHash` of
@@ -138,6 +139,11 @@
 //! the finalized checkpoint moved: the old head with the new safe or finalized hash is no fork
 //! choice of the store. The last arguments sent stay as they were. The prune at finality still
 //! runs, as it reads only the finalized checkpoint.
+//!
+//! The tick of a slot start needs no item, so the head loses the proposer boost of the last slot
+//! also when no block comes. It is at most one in each slot, so it comes before the queues: a queue
+//! that always has an item must not hold it back. A slot start that passes during an item ticks
+//! right after it.
 //!
 //! **A later INVALID.** A newPayload verdict, or an INVALID with a `latestValidHash` that the
 //! EL answers to a forkchoiceUpdated (the core takes one answer of the sink at the start of each
@@ -337,13 +343,16 @@ use state_transition::accessors::get_domain;
 use state_transition::{state_root, BackendError, Preset, StfError};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::future::poll_fn;
 use std::num::NonZeroU64;
 use std::sync::Arc;
+use std::task::Poll;
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::runtime::Handle;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tree_hash::TreeHash;
 
@@ -439,7 +448,8 @@ pub enum Outcome {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Served {
     /// The turn of the core that gave the answer, from 1. Each item of the queues, each verdict
-    /// of a newPayload call and each block tried again after one is a turn of its own. An
+    /// of a newPayload call, each block tried again after one and each slot start is a turn of its
+    /// own. An
     /// envelope whose newPayload call ran off the core gets its answer in the turn of the
     /// verdict, and a block that waited for that verdict in a later turn (see
     /// [Envelope import](crate::core::actor#envelope-import)).
@@ -608,6 +618,8 @@ enum Item<E: Preset> {
 enum Event<E: Preset> {
     /// The verdict of a newPayload call that ran off the core.
     Landed(Landed),
+    /// A slot start of the wall clock passed.
+    SlotStart,
     Item(Item<E>),
 }
 
@@ -975,8 +987,15 @@ impl<E: Preset> ChainCore<E> {
     ) -> Self {
         // `false` once each sender is gone and the queues are empty: the calls out still land.
         let mut open = true;
+        let mut slot_start = self.next_slot_start(runtime);
         while open || !self.calls.is_empty() || !self.retry.is_empty() {
-            let next = next_event(&mut self.landing, &mut self.retry, &mut queue, open);
+            let next = next_event(
+                &mut self.landing,
+                &mut self.retry,
+                &mut queue,
+                open,
+                slot_start,
+            );
             let Some(event) = runtime.block_on(next) else {
                 if !open {
                     // No verdict can come: the core holds a sender of them.
@@ -988,6 +1007,11 @@ impl<E: Preset> ChainCore<E> {
             let turn = self.begin_turn();
             match event {
                 Event::Landed(landed) => self.land(landed, turn),
+                Event::SlotStart => {
+                    // Before the tick: a slot that starts during it gets a tick of its own.
+                    slot_start = self.next_slot_start(runtime);
+                    self.refresh();
+                }
                 Event::Item(Item::Import(item)) => {
                     self.answer_import(item, turn, verifier, runtime);
                 }
@@ -1576,8 +1600,8 @@ impl<E: Preset> ChainCore<E> {
         Ok(())
     }
 
-    /// After a commit, an envelope import, a payload that left the store or an import that the
-    /// store refused after its tick: the tick to the wall clock ([`Self::tick`]), the prune at
+    /// At a slot start, and after a commit, an envelope import, a payload that left the store or an
+    /// import that the store refused after its tick: the tick to the wall clock ([`Self::tick`]), the prune at
     /// finality, the head and the forkchoiceUpdated (see [Fork choice](#fork-choice)). Nothing, no
     /// tick either, while the EL contradiction is set, and no new head and no forkchoiceUpdated
     /// while the tick or `get_head` fails.
@@ -1712,6 +1736,17 @@ impl<E: Preset> ChainCore<E> {
         let now = Instant::now();
         now.checked_add(self.verify_timeout.min(left))
             .unwrap_or(now)
+    }
+
+    /// The next slot start of the wall clock, on the clock of the timers of `runtime`. At most one
+    /// slot from now: a wall clock that is wrong, for example long before genesis, is read again.
+    fn next_slot_start(&self, runtime: &Handle) -> Instant {
+        let _context = runtime.enter();
+        // Read before the wall clock, so that the result is not after the slot start.
+        let now = Instant::now();
+        let slot_ms = self.config.slot_duration_ms();
+        let left = to_next_slot((self.clock)(), self.genesis_time, slot_ms);
+        now + left.min(Duration::from_millis(slot_ms))
     }
 
     /// The slot of the wall clock. `Err` (why, for the log) if `slot` is more than
@@ -1977,22 +2012,42 @@ fn to_next_slot(now_ms: u128, genesis_time: u64, slot_ms: u64) -> Duration {
     Duration::from_millis(u64::try_from(next - now_ms).unwrap_or(u64::MAX))
 }
 
-/// The next event of the core: the verdict of a newPayload call first, then a block of `retry`,
-/// then an item of `queue` while it is `open`. `None` once the queues are closed and empty.
+/// The next event of the core: the verdict of a newPayload call first, then `slot_start` if it
+/// passed, then a block of `retry`, then an item of `queue` while it is `open`. `None` once the
+/// queues are closed and empty.
 async fn next_event<E: Preset>(
     landing: &mut mpsc::Receiver<Landed>,
     retry: &mut VecDeque<ImportItem<E>>,
     queue: &mut CoreQueue<E>,
     open: bool,
+    slot_start: Instant,
 ) -> Option<Event<E>> {
+    let passed = poll_fn(|_| {
+        if Instant::now() < slot_start {
+            Poll::Pending
+        } else {
+            Poll::Ready(())
+        }
+    });
     tokio::select! {
         biased;
         Some(landed) = landing.recv() => Some(Event::Landed(landed)),
+        () = passed => Some(Event::SlotStart),
         // Polled, and so popped, only if no verdict landed.
         Some(item) = async { retry.pop_front() } => Some(Event::Item(Item::Import(item))),
         item = queue.next(), if open => item.map(Event::Item),
+        // Wakes an idle core: polled only if there is nothing to serve.
+        Some(()) = wake_at(slot_start) => Some(Event::SlotStart),
         else => None,
     }
+}
+
+/// Waits until `at`, or `None` once the runtime shut down. The timer is in a task of its own: a
+/// timer that the core thread polls panics when the runtime shuts down.
+async fn wake_at(at: Instant) -> Option<()> {
+    let mut timer = JoinSet::new();
+    timer.spawn(tokio::time::sleep_until(at));
+    timer.join_next().await?.ok()
 }
 
 /// Sends `outcome` on `reply` as the answer of turn `turn`. A caller that stopped waiting has

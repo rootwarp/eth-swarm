@@ -243,10 +243,11 @@ pub async fn import_with<V: BlsVerifier + 'static>(
     verifier: Arc<V>,
 ) -> (Outcome, ChainCore<Minimal>) {
     let (sender, queue) = queue::<Minimal>(QUEUE);
-    let writer = core.spawn(queue, verifier, Handle::current()).unwrap();
+    // Queued before the core starts. An idle core has a slot timer, and a paused clock goes to it.
     let reply = sender
         .import(block)
         .expect("the import queue must have room");
+    let writer = core.spawn(queue, verifier, Handle::current()).unwrap();
     let served = reply.await.expect("the core must answer");
     drop(sender);
     let core = writer.join().expect("the writer thread must not panic");
