@@ -118,16 +118,19 @@
 //! checkpoint that `get_head` reads (`store_target_checkpoint_state`, with the real
 //! `process_slots`).
 //!
-//! After a commit, an envelope import, or a refusal of the store after the tick of an import (the
-//! tick can move the checkpoints or the head), the head is `get_head` of the store. A new finalized
-//! checkpoint prunes the EL's verdicts at the bid `parent_block_hash` of the finalized block, the
-//! `finalizedBlockHash` of a forkchoiceUpdated ([`ExecutionStatuses::prune_finalized`]; nothing
-//! if the store has no such block). With a sink ([`ChainCore::with_forkchoice_sink`]) the core
-//! sends the forkchoiceUpdated arguments of the head ([`forkchoice_args`]) when they differ from
-//! the last ones it sent. If `get_head` fails, the head stays and no forkchoiceUpdated is sent,
-//! also when the safe or the finalized checkpoint moved: the old head with the new safe or
-//! finalized hash is no fork choice of the store. The last arguments sent stay as they were. The
-//! prune at finality still runs, as it reads only the finalized checkpoint.
+//! After a commit, an envelope import, a payload that left the store, or a refusal of the store
+//! after the tick of an import (the tick can move the checkpoints or the head), the head is
+//! `get_head` of the store. The store ticks to the wall clock first, with the checks of the tick of
+//! an import. So the head follows the time of that turn, not of the last block import, and a
+//! proposer boost of an earlier slot has no weight in it. A new finalized checkpoint prunes the
+//! EL's verdicts at the bid `parent_block_hash` of the finalized block, the `finalizedBlockHash` of
+//! a forkchoiceUpdated ([`ExecutionStatuses::prune_finalized`]; nothing if the store has no such
+//! block). With a sink ([`ChainCore::with_forkchoice_sink`]) the core sends the forkchoiceUpdated
+//! arguments of the head ([`forkchoice_args`]) when they differ from the last ones it sent. If that
+//! tick or `get_head` fails, the head stays and no forkchoiceUpdated is sent, also when the safe or
+//! the finalized checkpoint moved: the old head with the new safe or finalized hash is no fork
+//! choice of the store. The last arguments sent stay as they were. The prune at finality still
+//! runs, as it reads only the finalized checkpoint.
 //!
 //! **A later INVALID.** A newPayload verdict, or an INVALID with a `latestValidHash` that the
 //! EL answers to a forkchoiceUpdated (the core takes one answer of the sink at the start of each
@@ -164,7 +167,10 @@
 //! block before that step, as the step can move the finalized checkpoint too, and after
 //! `on_tick` it runs before the prune of the tick (`on_tick_unpruned`, then `prune_after_tick`),
 //! which can drop a block below the new finalized block. An `Invalid` payload of the justified
-//! block itself is not one: the head can move to its EMPTY node.
+//! block itself is not one: the head can move to its EMPTY node. The tick before `get_head` has the
+//! same check: if it sets the contradiction, there is no new head and no forkchoiceUpdated. What
+//! that turn did before the tick stays: a block is committed, and a payload is verified in the
+//! store, but its envelope is IGNORE.
 //!
 //! # Seen roots
 //!
@@ -241,10 +247,10 @@
 //!   on the finalized chain: IGNORE, and the store gets no payload (`insert_verified_payload`).
 //!   The verdict stays recorded.
 //!
-//! Then the payload is verified, the head and its forkchoiceUpdated follow in the same turn, and
-//! only then does the envelope get its answer. That turn does not tick: `on_tick` runs before
-//! `get_head` only at a block import, so this head is the one at the time of the last tick. The
-//! caller of the envelope can have stopped waiting: the verdict is applied all the same.
+//! Then the payload is verified, the store ticks to the wall clock, the head and its
+//! forkchoiceUpdated follow in the same turn, and only then does the envelope get its answer. If
+//! that tick sets the EL contradiction (see [Fork choice](#fork-choice)), the envelope is IGNORE.
+//! The caller of the envelope can have stopped waiting: the verdict is applied all the same.
 //!
 //! A block whose bid builds on the FULL payload of a block whose call is out (the bid
 //! `parent_block_hash` is the payload of that call) waits for that verdict, as parent payload
@@ -1126,11 +1132,15 @@ impl<E: Preset> ChainCore<E> {
         // The store can have moved on while the call was out: a block that a prune dropped, or
         // that is no longer on the finalized chain, gets no payload.
         if let Err(e) = insert_verified_payload(&mut self.store, root) {
-            return Outcome::Ignored(format!("fork choice: {e}"));
+            return Outcome::Ignored(refused(e));
         }
-        // The head and its forkchoiceUpdated follow in this turn, before any later item. No tick
-        // here: `on_tick` runs only at a block import, so `get_head` reads the last store time.
+        // The store ticks to the wall clock, and the head and its forkchoiceUpdated follow, in this
+        // turn, before any later item.
         self.refresh();
+        // That tick can set it, and then there is no head for the payload.
+        if self.statuses.el_contradiction() {
+            return Outcome::Ignored(EL_CONTRADICTION.into());
+        }
         Outcome::PayloadVerified { block_root: root }
     }
 
@@ -1482,12 +1492,27 @@ impl<E: Preset> ChainCore<E> {
         post: &BeaconState<E>,
         verdict: &dyn Fn(Vec<BlsSet>) -> BlsOutcome,
     ) -> Result<(), String> {
+        self.tick()?;
         let provider = Provider {
-            post,
+            post: Some(post),
             config: &self.config,
             verdict,
         };
-        let refused = |e: fork_choice::Error| format!("fork choice: {e}");
+        keep_justified_state(&mut self.store, &provider);
+        let justified = self.store.justified_checkpoint().clone();
+        let finalized = self.store.finalized_checkpoint().root;
+        on_block(&mut self.store, &provider, block).map_err(refused)?;
+        let sink = self.sink.as_deref();
+        check_justified(&self.store, &mut self.statuses, sink, &justified, finalized)?;
+        keep_justified_state(&mut self.store, &provider);
+        Ok(())
+    }
+
+    /// `on_tick` of the store with the wall clock, for a block import and for [`Self::refresh`].
+    /// `Err` is why the caller stops: a refusal of the store, or the EL contradiction if the tick
+    /// moved the justified checkpoint onto an invalid payload ([`check_justified`]). The caller
+    /// keeps the state of a justified checkpoint that moved ([`keep_justified_state`]).
+    fn tick(&mut self) -> Result<(), String> {
         // The time of the store never goes back.
         let now = u64::try_from((self.clock)()).unwrap_or(u64::MAX);
         let now = now.max(self.store.time_ms());
@@ -1498,22 +1523,34 @@ impl<E: Preset> ChainCore<E> {
         // Before the prune of the tick, which can drop a block below the new finalized block.
         check_justified(&self.store, &mut self.statuses, sink, &justified, finalized)?;
         prune_after_tick(&mut self.store);
-        keep_justified_state(&mut self.store, &provider);
-        let justified = self.store.justified_checkpoint().clone();
-        let finalized = self.store.finalized_checkpoint().root;
-        on_block(&mut self.store, &provider, block).map_err(refused)?;
-        check_justified(&self.store, &mut self.statuses, sink, &justified, finalized)?;
-        keep_justified_state(&mut self.store, &provider);
         Ok(())
     }
 
     /// After a commit, an envelope import, a payload that left the store or an import that the
-    /// store refused after its tick: the prune at finality, the head and the forkchoiceUpdated
-    /// (see [Fork choice](#fork-choice)). Nothing while the EL contradiction is set, and no new
-    /// head and no forkchoiceUpdated while `get_head` fails.
+    /// store refused after its tick: the tick to the wall clock ([`Self::tick`]), the prune at
+    /// finality, the head and the forkchoiceUpdated (see [Fork choice](#fork-choice)). Nothing, no
+    /// tick either, while the EL contradiction is set, and no new head and no forkchoiceUpdated
+    /// while the tick or `get_head` fails.
     fn refresh(&mut self) {
         if self.statuses.el_contradiction() {
             return;
+        }
+        let justified = self.store.justified_checkpoint().clone();
+        if let Err(why) = self.tick() {
+            tracing::warn!(%why, "fork choice did not tick: the head stays, no forkchoiceUpdated");
+            return;
+        }
+        if *self.store.justified_checkpoint() != justified {
+            // The epoch boundaries of `process_slots` need a verdict only for a deposit of a key
+            // that is not in the registry, which no VerifyBls call can give. Without that state
+            // `get_head` fails, the head stays, and the next block import tries again.
+            let verdict = |_: Vec<BlsSet>| BlsOutcome::NoVerdict("no VerifyBls call".into());
+            let provider = Provider {
+                post: None,
+                config: &self.config,
+                verdict: &verdict,
+            };
+            keep_justified_state(&mut self.store, &provider);
         }
         // It reads only the finalized checkpoint, so it does not wait for a head.
         self.note_finality();
@@ -1653,10 +1690,16 @@ impl<E: Preset> ChainCore<E> {
     }
 }
 
+/// Why a handler of the fork choice store refused, for the log.
+fn refused(e: fork_choice::Error) -> String {
+    format!("fork choice: {e}")
+}
+
 /// The state transition of fork choice for one block: the post-state that the core computed
 /// for it, and `process_slots` with the VerifyBls calls of the import.
 struct Provider<'a, E: Preset> {
-    post: &'a BeaconState<E>,
+    /// `None` for a tick alone, where no block goes to the store.
+    post: Option<&'a BeaconState<E>>,
     config: &'a ChainConfig,
     verdict: &'a dyn Fn(Vec<BlsSet>) -> BlsOutcome,
 }
@@ -1667,7 +1710,10 @@ impl<E: Preset> StateProvider<E> for Provider<'_, E> {
         state: &mut BeaconState<E>,
         _: &SignedBeaconBlock<E>,
     ) -> Result<(), StfError> {
-        state.clone_from(self.post);
+        let post = self.post.ok_or_else(|| {
+            StfError::SignatureBackend(BackendError("a tick has no post-state".into()))
+        })?;
+        state.clone_from(post);
         Ok(())
     }
 

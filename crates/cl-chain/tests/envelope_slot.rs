@@ -30,8 +30,8 @@ use consensus_types::gloas::{Checkpoint, ExecutionPayloadBid, ExecutionPayloadEn
 use consensus_types::primitives::{BLSSignature, Bytes32, Hash32};
 use consensus_types::{EthSpec, Minimal};
 use el::{
-    commit_all, empty_child, freeze, full_child, full_child_at, hash, payload_block, root,
-    within_wall, Block, Data, Envelope, State, WALL_LIMIT,
+    block_item, commit_all, empty_child, freeze, full_child, full_child_at, hash, payload_block,
+    root, step, within_wall, Block, Data, Envelope, State, WALL_LIMIT,
 };
 use ethswarm_proto::verify::BlsSet;
 use fork_choice::testing::set_unrealized_justified_checkpoint;
@@ -297,6 +297,8 @@ fn invalid_on(post: &State) -> ElVerdict {
 struct Sent {
     args: Arc<Mutex<Vec<ForkchoiceArgs>>>,
     halted: Arc<AtomicBool>,
+    /// A clock, and the time to which the halt of the sink moves it.
+    on_halt: Option<(SetClock, u128)>,
 }
 
 impl Sent {
@@ -330,6 +332,9 @@ impl ForkchoiceSink for Sent {
 
     fn halt(&self) {
         self.halted.store(true, Ordering::SeqCst);
+        if let Some((clock, to)) = &self.on_halt {
+            clock.set(*to);
+        }
     }
 }
 
@@ -1236,6 +1241,39 @@ async fn a_late_valid_whose_tick_justifies_an_invalid_payload_halts_the_core() {
         epoch_1,
         "no tick after the EL contradiction"
     );
+}
+
+/// The core does not tick the store after the EL contradiction. The import of `b` ticks the store
+/// into epoch 1, and that tick sets the contradiction. The clock then moves to the next slot, in
+/// the same turn. The store stays at the time of the tick that set the contradiction. The head
+/// stays, and the core sends no forkchoiceUpdated.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tick_that_sets_the_el_contradiction_is_the_last_tick() {
+    let f = fixture();
+    let (b, _) = payload_block(&f, 0x5a, 2);
+    let epoch_1 = slot_start(&f, Minimal::slots_per_epoch());
+    let next = slot_start(&f, Minimal::slots_per_epoch() + 1);
+    let clock = SetClock::at(0);
+    let sent = Sent {
+        on_halt: Some((clock.clone(), next)),
+        ..Sent::default()
+    };
+    let verify = FakeVerify::new(Answer::Valid);
+    let core = before_a_tick_that_latches(f, &clock, &sent, &[], &verify).await;
+    let (head, updates) = (core.head(), sent.count());
+
+    clock.set(epoch_1);
+    let (outcome, core) = step(core, block_item(&b), &verify).await;
+    assert!(ignored(&outcome), "{outcome:?}");
+    assert!(sent.halted(), "the sink must halt");
+    assert!(core.execution_statuses().el_contradiction());
+    assert_eq!(
+        u128::from(core.fork_choice().time_ms()),
+        epoch_1,
+        "no tick after the EL contradiction"
+    );
+    assert_eq!(core.head(), head, "the head must stay");
+    assert_eq!(sent.count(), updates, "no forkchoiceUpdated");
 }
 
 // ---------------------------------------------------------------------------------------------
