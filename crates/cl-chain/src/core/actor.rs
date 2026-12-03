@@ -9,7 +9,8 @@
 //! IGNOREs it. The verdict of a newPayload call that ran off the core comes first, then the tick of
 //! a slot start (see [Fork choice](#fork-choice)), then the blocks that waited for a verdict (see
 //! [Envelope import](#envelope-import)). When more than one queue holds an item, the thread serves
-//! block import first, then envelope, then gossip commit. Once each sender is gone, the thread
+//! block import first, then envelope, then gossip commit. The tick of a store that catches up with
+//! the wall clock comes last (see [Fork choice](#fork-choice)). Once each sender is gone, the thread
 //! still applies the verdicts of the calls out, and imports the blocks that waited for them, before
 //! it returns.
 //!
@@ -148,6 +149,12 @@
 //! that always has an item must not hold it back. A slot start that passes during an item ticks
 //! right after it.
 //!
+//! One turn ticks the store at most [`MAX_TICK_SLOTS_PER_TURN`] slots forward, so a wall clock that
+//! is far ahead does not hold the core in one turn. A store that this leaves behind the wall clock
+//! ticks on in the next turns, with no wait for a slot start. These ticks come after each verdict,
+//! each block to try again and each item of the queues, so they do not hold them back. The import of
+//! a block ticks the store too. A block after the slot of the store is IGNORE, and it can come again.
+//!
 //! **A later INVALID.** A newPayload verdict, or an INVALID with a `latestValidHash` that the
 //! EL answers to a forkchoiceUpdated (the core takes one answer of the sink at the start of each
 //! turn, [`ForkchoiceSink::take_outcome`]: an unread INVALID first, else the latest), can make
@@ -285,14 +292,13 @@
 //!   verified;
 //! - the lookahead of the parent pre-state does not reach the block slot: IGNORE at once, with no
 //!   VerifyBls call. Each validator could sign such a block and take its places. The block can
-//!   come again once the payload is verified;
+//!   come again once the payload is verified. Each block on the far-parent path is such a block. An
+//!   honest one is rare: its parent is more than [`PRE_STATE_EPOCHS`] epochs old, and the envelope
+//!   of that parent is late;
 //! - the same block waits already, or one of the two bounds leaves it no place: IGNORE at once,
 //!   with no VerifyBls call. This reads the unsigned message, so it only refuses;
 //! - the proposer signature. Only a block that passes it takes its place: a block that its proposer
 //!   did not sign takes none.
-//!
-//! A block on the far-parent path waits too, and the core does not know the proposer of its slot
-//! before the walk. So the bounds above are the only limit on such blocks.
 //!
 //! A block that waits is neither answered nor refused meanwhile. After the verdict it goes through
 //! the block import again from the start, in a turn of its own after the other verdicts that landed
@@ -350,7 +356,7 @@ use state_transition::accessors::get_domain;
 use state_transition::{state_root, BackendError, Preset, StfError};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::future::poll_fn;
+use std::future::{poll_fn, ready};
 use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::task::Poll;
@@ -383,11 +389,10 @@ pub const DEFAULT_ENGINE_TIMEOUT: Duration = NEW_PAYLOAD_CALL_TIMEOUT;
 /// they build on, across all calls and proposers \[est\]: a bound on their memory. It is the places
 /// of 32 pairs of a slot and a proposer ([`MAX_HELD_BLOCKS_PER_PROPOSER_PER_SLOT`]). A call is out
 /// for 8 s at most and a slot has one proposer, so an honest chain fills the places of a few pairs,
-/// and the cap of one pair binds first. A block near its parent waits only if its signer is the
-/// proposer of its slot, and that slot is after the parent: a validator takes places only for its
-/// own slots. The core does not know the proposer of a block far after its parent before the walk,
-/// so signed blocks of 32 pairs far after a parent can fill it. Past it, such a block is IGNORE at
-/// once, as a block on a payload that is not verified.
+/// and the cap of one pair binds first. A block waits only if its signer is the proposer of its slot
+/// in the lookahead of its parent, and that slot is after the parent: a validator takes places only
+/// for its own slots. Past it, such a block is IGNORE at once, as a block on a payload that is not
+/// verified.
 pub const MAX_HELD_BLOCKS: usize = 64;
 
 /// The most blocks of one proposer at one slot that wait for the verdict of a newPayload call,
@@ -408,6 +413,12 @@ pub const MAX_NEW_PAYLOAD_CALLS: usize = 32;
 /// after the current slot of fork choice is IGNORE too, so this bound counts only while the
 /// time of the store is ahead of the wall clock.
 pub const MAX_FUTURE_SLOTS: u64 = 1;
+
+/// The most slots that one turn of the core ticks the fork choice store forward \[est\]: one day of
+/// 12 s slots. Fork choice ticks once for each slot, so without it a wall clock that is far ahead
+/// holds the core in one turn. A restart after some hours ticks to the wall clock in one turn. A
+/// longer gap takes one turn for each day (see [Fork choice](crate::core::actor#fork-choice)).
+pub const MAX_TICK_SLOTS_PER_TURN: u64 = 7_200;
 
 /// The most roots of refused blocks that the core keeps \[est\]. Past it, the root refused
 /// first goes.
@@ -455,11 +466,10 @@ pub enum Outcome {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Served {
     /// The turn of the core that gave the answer, from 1. Each item of the queues, each verdict
-    /// of a newPayload call, each block tried again after one and each slot start is a turn of its
-    /// own. An
-    /// envelope whose newPayload call ran off the core gets its answer in the turn of the
-    /// verdict, and a block that waited for that verdict in a later turn (see
-    /// [Envelope import](crate::core::actor#envelope-import)).
+    /// of a newPayload call, each block tried again after one, each slot start and each tick of a
+    /// store that catches up is a turn of its own. An envelope whose newPayload call ran off the
+    /// core gets its answer in the turn of the verdict, and a block that waited for that verdict in
+    /// a later turn (see [Envelope import](crate::core::actor#envelope-import)).
     pub turn: u64,
     /// What the core did.
     pub outcome: Outcome,
@@ -625,7 +635,7 @@ enum Item<E: Preset> {
 enum Event<E: Preset> {
     /// The verdict of a newPayload call that ran off the core.
     Landed(Landed),
-    /// A slot start of the wall clock passed.
+    /// A slot start of the wall clock passed, or the store is behind the wall clock.
     SlotStart,
     Item(Item<E>),
 }
@@ -747,6 +757,9 @@ pub struct ChainCore<E: Preset> {
     retry: VecDeque<ImportItem<E>>,
     clock: UnixClock,
     turns: u64,
+    /// The time that the ticks of this turn do not pass, in Unix milliseconds
+    /// ([`MAX_TICK_SLOTS_PER_TURN`]).
+    tick_limit: u64,
     hooks: Hooks,
 }
 
@@ -810,6 +823,7 @@ impl<E: Preset> ChainCore<E> {
             retry: VecDeque::new(),
             clock: Arc::new(system_clock),
             turns: 0,
+            tick_limit: 0,
             hooks: Hooks::default(),
         })
     }
@@ -995,6 +1009,8 @@ impl<E: Preset> ChainCore<E> {
         // `false` once each sender is gone and the queues are empty: the calls out still land.
         let mut open = true;
         let mut slot_start = self.next_slot_start(runtime);
+        // `true` while the cap on the ticks of a turn leaves the store behind the wall clock.
+        let mut behind = false;
         while open || !self.calls.is_empty() || !self.retry.is_empty() {
             let next = next_event(
                 &mut self.landing,
@@ -1002,6 +1018,7 @@ impl<E: Preset> ChainCore<E> {
                 &mut queue,
                 open,
                 slot_start,
+                behind,
             );
             let Some(event) = runtime.block_on(next) else {
                 if !open {
@@ -1017,10 +1034,8 @@ impl<E: Preset> ChainCore<E> {
                 Event::SlotStart => {
                     // Before the tick: a slot that starts during it gets a tick of its own.
                     slot_start = self.next_slot_start(runtime);
-                    // The timer can end before the wall clock is at the slot start. The store then
-                    // has no new slot to tick to.
-                    let next_slot = get_current_slot(&self.store).saturating_add(1);
-                    if self.check_slot(next_slot).is_ok() {
+                    // The timer can end before the wall clock is at the slot start.
+                    if self.has_new_slot() {
                         self.refresh();
                     }
                 }
@@ -1037,14 +1052,17 @@ impl<E: Preset> ChainCore<E> {
                     answer(reply, turn, Outcome::Ignored("no gossip commit yet".into()));
                 }
             }
+            behind = self.is_behind(behind);
         }
         self
     }
 
-    /// Starts a turn, and gives its number. Before its item or verdict: the finalized payload of
-    /// the table, then an answer of the EL to a forkchoiceUpdated.
+    /// Starts a turn, and gives its number. Before its item or verdict: the limit of its ticks, the
+    /// finalized payload of the table, then an answer of the EL to a forkchoiceUpdated.
     fn begin_turn(&mut self) -> u64 {
         self.turns += 1;
+        let cap = MAX_TICK_SLOTS_PER_TURN.saturating_mul(self.config.slot_duration_ms());
+        self.tick_limit = self.store.time_ms().saturating_add(cap);
         self.note_finality();
         self.fcu_answer();
         self.turns
@@ -1298,9 +1316,10 @@ impl<E: Preset> ChainCore<E> {
         let near =
             slot.saturating_sub(parent_state.slot) <= PRE_STATE_EPOCHS * E::slots_per_epoch();
         // With a call out for it, the block can wait, but it takes its place only once its
-        // proposer signed it. A block that has no place costs no VerifyBls call. A near block past
-        // the lookahead has none: each validator could sign such blocks and fill the places.
-        if unverified && ((near && scheduled.is_err()) || !self.can_wait(block_root, block)) {
+        // proposer signed it. A block that has no place costs no VerifyBls call. A block past the
+        // lookahead, and so each far one, has none: each validator could sign such blocks and fill
+        // the places.
+        if unverified && (scheduled.is_err() || !self.can_wait(block_root, block)) {
             return ignored();
         }
         let verdict = |sets: Vec<BlsSet>| verify(runtime, verifier, sets, deadline);
@@ -1377,10 +1396,6 @@ impl<E: Preset> ChainCore<E> {
             if let Some(stop) = signature_stop(&mut self.refused, block_root, block, reply, checked)
             {
                 return stop;
-            }
-            if unverified {
-                *waits = Some(block_root);
-                return ignored();
             }
             // The VerifyBls call can take up to the deadline: the slot of the walk is the slot of
             // the clock after it, so the block slot is checked again against that slot.
@@ -1608,14 +1623,15 @@ impl<E: Preset> ChainCore<E> {
         Ok(())
     }
 
-    /// `on_tick` of the store with the wall clock, for a block import and for [`Self::refresh`].
+    /// `on_tick` of the store with the wall clock, for a block import and for [`Self::refresh`], at
+    /// most to the limit of this turn ([`MAX_TICK_SLOTS_PER_TURN`]).
     /// `Err` is why the caller stops: a refusal of the store, or the EL contradiction if the tick
     /// moved the justified checkpoint onto an invalid payload ([`check_justified`]). The caller
     /// keeps the state of a justified checkpoint that moved ([`keep_justified_state`]).
     fn tick(&mut self) -> Result<(), String> {
         // The time of the store never goes back.
         let now = u64::try_from((self.clock)()).unwrap_or(u64::MAX);
-        let now = now.max(self.store.time_ms());
+        let now = now.min(self.tick_limit).max(self.store.time_ms());
         let justified = self.store.justified_checkpoint().clone();
         let finalized = self.store.finalized_checkpoint().root;
         on_tick_unpruned(&mut self.store, now).map_err(refused)?;
@@ -1627,8 +1643,9 @@ impl<E: Preset> ChainCore<E> {
     }
 
     /// At a slot start, and after a commit, an envelope import, a payload that left the store or an
-    /// import that the store refused after its tick: the tick to the wall clock ([`Self::tick`]),
-    /// the prune at finality, the head and the forkchoiceUpdated (see [Fork choice](#fork-choice)).
+    /// import that the store refused after its tick: the tick to the wall clock, or to the limit of
+    /// the turn ([`Self::tick`]), the prune at finality, the head and the forkchoiceUpdated (see
+    /// [Fork choice](#fork-choice)). Also for a store that catches up ([`Self::is_behind`]).
     /// Nothing, no tick either, while the EL contradiction is set, and no new head and no
     /// forkchoiceUpdated while the tick or `get_head` fails.
     fn refresh(&mut self) {
@@ -1682,8 +1699,12 @@ impl<E: Preset> ChainCore<E> {
     }
 
     /// A new finalized checkpoint of the store prunes the EL's verdicts at the bid
-    /// `parent_block_hash` of its block, which the table keeps as the finalized payload.
+    /// `parent_block_hash` of its block, which the table keeps as the finalized payload. Nothing
+    /// while the EL contradiction is set: the table does not change then.
     fn note_finality(&mut self) {
+        if self.statuses.el_contradiction() {
+            return;
+        }
         let finalized = self.store.finalized_checkpoint();
         if *finalized != self.finalized {
             if let Some(bid) = bid_of(&self.store, &finalized.root) {
@@ -1776,6 +1797,21 @@ impl<E: Preset> ChainCore<E> {
         now.checked_add(left.min(Duration::from_millis(slot_ms)))
             .or_else(|| now.checked_add(Duration::from_secs(1)))
             .unwrap_or(now)
+    }
+
+    /// `true` if the wall clock is in a later slot than the store: a slot to tick to.
+    fn has_new_slot(&self) -> bool {
+        self.check_slot(get_current_slot(&self.store).saturating_add(1))
+            .is_ok()
+    }
+
+    /// `true` if the limit of this turn, or of an earlier one (`before`), stopped a tick and the store
+    /// is still before the slot of the wall clock: it ticks on in a later turn. Never after the EL
+    /// contradiction, as the store does not tick then.
+    fn is_behind(&self, before: bool) -> bool {
+        (before || self.store.time_ms() >= self.tick_limit)
+            && !self.statuses.el_contradiction()
+            && self.has_new_slot()
     }
 
     /// The slot of the wall clock. `Err` (why, for the log) if `slot` is more than
@@ -2049,14 +2085,15 @@ fn to_next_slot(now_ms: u128, genesis_time: u64, slot_ms: u64) -> Duration {
 }
 
 /// The next event of the core: the verdict of a newPayload call first, then `slot_start` if it
-/// passed, then a block of `retry`, then an item of `queue` while it is `open`. `None` once the
-/// queues are closed and empty.
+/// passed, then a block of `retry`, then an item of `queue` while it is `open`, then at once the next
+/// tick of a store that is `behind` the wall clock. `None` once the queues are closed and empty.
 async fn next_event<E: Preset>(
     landing: &mut mpsc::Receiver<Landed>,
     retry: &mut VecDeque<ImportItem<E>>,
     queue: &mut CoreQueue<E>,
     open: bool,
     slot_start: Instant,
+    behind: bool,
 ) -> Option<Event<E>> {
     let passed = poll_fn(|_| {
         if Instant::now() < slot_start {
@@ -2072,6 +2109,7 @@ async fn next_event<E: Preset>(
         // Polled, and so popped, only if no verdict landed.
         Some(item) = async { retry.pop_front() } => Some(Event::Item(Item::Import(item))),
         item = queue.next(), if open => item.map(Event::Item),
+        () = ready(()), if behind => Some(Event::SlotStart),
         // Wakes an idle core: polled only if there is nothing to serve.
         Some(()) = wake_at(slot_start) => Some(Event::SlotStart),
         else => None,

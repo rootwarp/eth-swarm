@@ -1705,6 +1705,32 @@ async fn a_tick_that_latches_before_a_refused_block_does_not_refresh() {
     assert_eq!(t.el.forkchoice_updates().len(), updates);
 }
 
+/// No turn prunes the execution statuses after the EL contradiction. The tick of an import sets the
+/// contradiction, and it also moves the finalized checkpoint ([`before_a_tick_to_d`] where the
+/// payload of `p` left the store first). A later turn sees that new checkpoint. The table must keep
+/// the verdict at its execution hash, the payload of `p`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_turn_after_the_el_contradiction_does_not_prune_the_execution_statuses() {
+    let (t, d, other) = before_a_tick_to_d(|store| {
+        assert!(invalidate_payloads(store, |payload| *payload == hash(0x31)));
+    })
+    .await;
+    let (_, finalized) = justified_on_d_finalized_on_c(&t.c.0, &d);
+    let (_, core) = step(t.core, block_item(&other), &t.verify).await;
+    assert!(core.execution_statuses().el_contradiction());
+    assert_eq!(core.fork_choice().finalized_checkpoint(), &finalized);
+    let recorded = core.execution_statuses().len();
+
+    let (_, core) = step(core, Item::Gossip, &t.verify).await;
+    let statuses = core.execution_statuses();
+    assert_eq!(
+        statuses.status(&hash(0x31)),
+        Some(ExecutionStatus::Optimistic),
+        "the table must keep the verdict at the new finalized execution hash"
+    );
+    assert_eq!(statuses.len(), recorded, "the table must not change");
+}
+
 /// `on_block` itself moves the checkpoints. The `later` core on a test clock in slot 27, with `c`
 /// on the FULL payload of `p` and `d` on the EMPTY node of `c` committed. The anchor is the
 /// justified and the finalized block, and the unrealized ones too, so the tick of the next import

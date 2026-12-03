@@ -3,6 +3,7 @@
 //! call that can still be sent before the next slot start runs off the core, and its verdict
 //! comes back to the core as a later turn, fail closed. A call that cannot be sent in time is not
 //! made: its envelope is IGNORE and can come again. The core ticks fork choice at each slot start.
+//! One turn ticks it at most [`MAX_TICK_SLOTS_PER_TURN`] slots forward.
 //!
 //! The EL here is a scripted newPayload call: the test answers each call by hand, or never. A
 //! test on the paused clock holds the Tokio clock still (`freeze`), moves it by hand, bounds each
@@ -20,7 +21,7 @@ mod support;
 use cl_chain::core::snapshot::PRE_STATE_EPOCHS;
 use cl_chain::core::{
     queue, ChainCore, CoreSender, Head, Outcome, Served, MAX_HELD_BLOCKS,
-    MAX_HELD_BLOCKS_PER_PROPOSER_PER_SLOT, MAX_NEW_PAYLOAD_CALLS,
+    MAX_HELD_BLOCKS_PER_PROPOSER_PER_SLOT, MAX_NEW_PAYLOAD_CALLS, MAX_TICK_SLOTS_PER_TURN,
 };
 use cl_chain::engine::client::{FcuOutcome, NewPayload, NewPayloadFuture};
 use cl_chain::engine::fcu::{ForkchoiceArgs, ForkchoiceSink, PayloadStatus, CUSTODY_COLUMN_BYTES};
@@ -30,8 +31,8 @@ use consensus_types::gloas::{Checkpoint, ExecutionPayloadBid, ExecutionPayloadEn
 use consensus_types::primitives::{BLSSignature, Bytes32, Hash32};
 use consensus_types::{EthSpec, Minimal};
 use el::{
-    block_item, commit_all, empty_child, freeze, full_child, full_child_at, hash, payload_block,
-    root, step, within_wall, Block, Data, Envelope, State, WALL_LIMIT,
+    advanced, block_item, commit_all, empty_child, freeze, full_child, full_child_at, hash,
+    payload_block, root, sealed, step, within_wall, Block, Data, Envelope, State, WALL_LIMIT,
 };
 use ethswarm_proto::verify::BlsSet;
 use fork_choice::testing::set_unrealized_justified_checkpoint;
@@ -42,8 +43,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use support::{
-    envelope_of, fixture, slot_start, tokio_clock, Answer, FakeVerify, Fixture, PayloadVerified,
-    SetClock, QUEUE,
+    clock_at, envelope_of, fixture, slot_start, tokio_clock, Answer, FakeVerify, Fixture,
+    PayloadVerified, SetClock, QUEUE,
 };
 use tokio::runtime::Handle;
 use tokio::sync::{mpsc, oneshot, Notify};
@@ -259,6 +260,11 @@ async fn pending(answer: &mut oneshot::Receiver<Served>, what: &str) {
     }
 }
 
+/// Waits [`QUIET`] of wall-clock time, to see that the core does nothing more.
+async fn quiet() {
+    within_wall(std::future::pending::<()>(), QUIET).await;
+}
+
 /// Lets the runtime run until `done`, without a Tokio timer: on the frozen clock a sleep never
 /// ends.
 async fn until(what: &str, done: impl Fn() -> bool) {
@@ -301,6 +307,8 @@ struct Sent {
     halted: Arc<AtomicBool>,
     /// A clock, and the time to which the halt of the sink moves it.
     on_halt: Option<(SetClock, u128)>,
+    /// The number of turns that the core started before the EL contradiction.
+    turns: Arc<AtomicUsize>,
 }
 
 impl Sent {
@@ -321,6 +329,10 @@ impl Sent {
     fn halted(&self) -> bool {
         self.halted.load(Ordering::SeqCst)
     }
+
+    fn turns(&self) -> usize {
+        self.turns.load(Ordering::SeqCst)
+    }
 }
 
 impl ForkchoiceSink for Sent {
@@ -328,7 +340,9 @@ impl ForkchoiceSink for Sent {
         self.args.lock().unwrap().push(args);
     }
 
+    /// The core takes an outcome once at the start of each turn.
     fn take_outcome(&self) -> Option<FcuOutcome> {
+        self.turns.fetch_add(1, Ordering::SeqCst);
         None
     }
 
@@ -1539,6 +1553,236 @@ async fn a_slot_timer_that_ends_before_the_slot_start_does_not_tick() {
     live.stop().await;
 }
 
+/// Commits `blocks` on `core`, whose cl-verify answers VALID. Returns the turn of each block and the
+/// core. The senders are gone before the core starts, so it has no turn after the last block.
+async fn commit_in_turns(
+    core: ChainCore<Minimal>,
+    blocks: &[&Block],
+) -> (Vec<u64>, ChainCore<Minimal>) {
+    let (outcomes, core) = serve_in_turns(core, blocks).await;
+    let turns = outcomes.iter().zip(blocks).map(|(served, block)| {
+        assert_eq!(served.outcome, committed(block));
+        served.turn
+    });
+    (turns.collect(), core)
+}
+
+/// Serves `blocks` on `core` as [`commit_in_turns`], and returns each answer.
+async fn serve_in_turns(
+    core: ChainCore<Minimal>,
+    blocks: &[&Block],
+) -> (Vec<Served>, ChainCore<Minimal>) {
+    let (sender, queue) = queue::<Minimal>(QUEUE);
+    let queued: Vec<_> = blocks
+        .iter()
+        .map(|block| sender.import((*block).clone()).unwrap())
+        .collect();
+    drop(sender);
+    let verify = FakeVerify::new(Answer::Valid);
+    let writer = core.spawn(queue, verify, Handle::current()).unwrap();
+    let mut answers = Vec::new();
+    for mut answer in queued {
+        answers.push(served(&mut answer, "a block").await);
+    }
+    let core = tokio::task::spawn_blocking(move || writer.join().unwrap());
+    (answers, core.await.unwrap())
+}
+
+/// One turn ticks fork choice at most [`MAX_TICK_SLOTS_PER_TURN`] slots forward. The store is in
+/// slot 0, and the wall clock is ten times that number of slots later. The import of a block is one
+/// turn, and it ticks the store more than once.
+#[tokio::test(start_paused = true)]
+async fn one_turn_ticks_fork_choice_at_most_the_cap() {
+    let f = fixture();
+    let (p, _) = payload_block(&f, 0xd6, 1);
+    let cap = slot_start(&f, MAX_TICK_SLOTS_PER_TURN);
+    let clock = clock_at(slot_start(&f, 10 * MAX_TICK_SLOTS_PER_TURN));
+    let _frozen = freeze();
+    let (_, core) = commit_in_turns(f.core.with_clock(clock), &[&p]).await;
+    assert_eq!(
+        u128::from(core.fork_choice().time_ms()),
+        cap,
+        "one turn must tick the store to the cap and not past it"
+    );
+}
+
+/// A store that catches up does not hold back the queues. The wall clock is ten caps after the
+/// store, and two blocks are in the queue. The core serves the second block in the turn after the
+/// first one, while the store is still behind the wall clock.
+#[tokio::test(start_paused = true)]
+async fn the_queues_come_before_the_ticks_of_a_store_that_catches_up() {
+    let f = fixture();
+    let blocks = [1, 2].map(|graffiti| payload_block(&f, 0xd7, graffiti).0);
+    let caps = slot_start(&f, 2 * MAX_TICK_SLOTS_PER_TURN);
+    let clock = clock_at(slot_start(&f, 10 * MAX_TICK_SLOTS_PER_TURN));
+    let _frozen = freeze();
+    let core = f.core.with_clock(clock);
+    let (turns, core) = commit_in_turns(core, &[&blocks[0], &blocks[1]]).await;
+    assert_eq!(turns, [1, 2], "no tick may come between the two blocks");
+    assert_eq!(
+        u128::from(core.fork_choice().time_ms()),
+        caps,
+        "the store must still be behind the wall clock"
+    );
+}
+
+/// The store catches up with the wall clock with no event. It is in slot 1, and the wall clock jumps
+/// three caps forward. At the next slot start the core ticks three times, one cap in each turn. The
+/// head then has no boost of slot 1, and the core sends one forkchoiceUpdated. After that, the core
+/// is idle until the next slot start, where it ticks once.
+#[tokio::test(start_paused = true)]
+async fn a_store_behind_the_wall_clock_catches_up_with_no_event() {
+    let Boosted {
+        core,
+        q,
+        config,
+        sent,
+        ..
+    } = Boosted::new().await;
+    let slot_ms = u128::from(config.slot_duration_ms());
+    let now = u128::from(core.fork_choice().time_ms());
+    let clock = SetClock::at(now);
+    let updates = sent.count();
+    let _frozen = freeze();
+    let live = Live::start(
+        core.with_clock(clock.clock()),
+        &FakeVerify::new(Answer::Valid),
+    );
+    soon(&mut live.gossip(), "the core runs").await;
+    let turns = sent.turns();
+
+    let wall = now + u128::from(3 * MAX_TICK_SLOTS_PER_TURN) * slot_ms;
+    clock.set(wall);
+    tokio::time::advance(secs(6)).await;
+    until("the core must tick in three turns", || {
+        sent.turns() >= turns + 3
+    })
+    .await;
+    quiet().await;
+    assert_eq!(
+        sent.turns(),
+        turns + 3,
+        "the core must be idle once the store is at the wall clock"
+    );
+    let next = wall + slot_ms;
+    clock.set(next);
+    tokio::time::advance(secs(6)).await;
+    until("the core must tick at the next slot start", || {
+        sent.turns() >= turns + 4
+    })
+    .await;
+    quiet().await;
+    assert_eq!(sent.turns(), turns + 4, "one tick at the next slot start");
+
+    let core = live.stop().await;
+    let store = core.fork_choice();
+    assert_eq!(u128::from(store.time_ms()), next);
+    assert!(
+        store.proposer_boost_root().is_zero(),
+        "the store must have no boost of slot 1"
+    );
+    assert_eq!(core.head().block_root, root(&q));
+    assert_eq!(core.head().payload_status, PayloadStatus::Full);
+    assert_eq!(sent.last_head(), Some(hash(Q_PAYLOAD)));
+    assert_eq!(sent.count(), updates + 1, "the head changed once");
+}
+
+/// An item that ticks nothing does not stop a store that catches up. The wall clock is three caps
+/// after the store, and a block and a gossip item are in the queue. The import of the block ticks one
+/// cap. After the gossip item, the core ticks two more caps in two turns, with no slot start.
+#[tokio::test(start_paused = true)]
+async fn a_store_that_catches_up_goes_on_after_an_item() {
+    let f = fixture();
+    let (p, _) = payload_block(&f, 0xda, 1);
+    let wall = slot_start(&f, 3 * MAX_TICK_SLOTS_PER_TURN);
+    let sent = Sent::default();
+    let core = f
+        .core
+        .with_clock(clock_at(wall))
+        .with_forkchoice_sink(sent.clone(), [0; CUSTODY_COLUMN_BYTES]);
+    let _frozen = freeze();
+    let (sender, queue) = queue::<Minimal>(QUEUE);
+    let _answers = (sender.import(p).unwrap(), sender.gossip().unwrap());
+    let verify = FakeVerify::new(Answer::Valid);
+    let writer = core.spawn(queue, verify, Handle::current()).unwrap();
+    until("the core must tick in two turns after the items", || {
+        sent.turns() >= 4
+    })
+    .await;
+    drop(sender);
+    let core = tokio::task::spawn_blocking(move || writer.join().unwrap());
+    let core = core.await.unwrap();
+    assert_eq!(u128::from(core.fork_choice().time_ms()), wall);
+}
+
+/// A store behind the wall clock does not catch up after the EL contradiction. The wall clock jumps
+/// ten caps forward, into epoch 1 and past it. The first tick stops at the cap, and it sets the
+/// contradiction. Then the core has no more turns, the store and the head stay, and the core sends
+/// no forkchoiceUpdated.
+#[tokio::test(start_paused = true)]
+async fn a_store_behind_the_wall_clock_does_not_catch_up_after_the_el_contradiction() {
+    let f = fixture();
+    let slot_ms = u128::from(f.config.slot_duration_ms());
+    let cap = u128::from(MAX_TICK_SLOTS_PER_TURN) * slot_ms;
+    let (clock, sent) = (SetClock::at(0), Sent::default());
+    let verify = FakeVerify::new(Answer::Valid);
+    let core = before_a_tick_that_latches(f, &clock, &sent, &[], &verify).await;
+    let (head, updates) = (core.head(), sent.count());
+    let now = u128::from(core.fork_choice().time_ms());
+
+    let _frozen = freeze();
+    let live = Live::start(core, &verify);
+    let first = served(&mut live.gossip(), "the core runs").await.turn;
+    clock.set(now + 10 * cap);
+    tokio::time::advance(secs(6)).await;
+    until("the tick must set the EL contradiction", || sent.halted()).await;
+    quiet().await;
+    let last = served(&mut live.gossip(), "the core is idle").await.turn;
+    assert_eq!(last, first + 2, "one turn must tick the store");
+
+    let core = live.stop().await;
+    assert!(core.execution_statuses().el_contradiction());
+    assert_eq!(
+        u128::from(core.fork_choice().time_ms()),
+        now + cap,
+        "no tick after the EL contradiction"
+    );
+    assert_eq!(core.head(), head, "the head must stay");
+    assert_eq!(sent.count(), updates, "no forkchoiceUpdated");
+}
+
+/// A block after the slot of a store that catches up is IGNORE, and it can come again. The wall clock
+/// is 20 slots after the cap, and the block `c` is 10 slots after it. The first import ticks the store
+/// to the cap, so fork choice refuses `c`, and the core keeps no refusal. One slot later the same
+/// block commits. A test seam stands for the walks from `p` to the epoch of `c`.
+#[tokio::test(start_paused = true)]
+async fn a_block_after_the_slot_of_a_store_that_catches_up_can_come_again() {
+    let f = fixture();
+    let (p, post) = payload_block(&f, 0xd8, 1);
+    let slot = MAX_TICK_SLOTS_PER_TURN + 10;
+    let epoch = Minimal::epoch_at_slot(slot);
+    let mut kept = advanced(&post, 2, &f.config);
+    kept.slot = epoch * Minimal::slots_per_epoch() - 1;
+    let (c, _) = empty_child(&f.config, &p, &kept, slot, 0xd9);
+    let walls = [20, 21].map(|n| slot_start(&f, MAX_TICK_SLOTS_PER_TURN + n));
+    let clock = SetClock::at(slot_start(&f, 1));
+    let _frozen = freeze();
+    let (_, core) = commit_in_turns(f.core.with_clock(clock.clock()), &[&p]).await;
+    let core = core.with_advanced_state(root(&p), epoch, kept);
+
+    clock.set(walls[0]);
+    let (answers, core) = serve_in_turns(core, &[&c]).await;
+    let outcome = &answers[0].outcome;
+    assert!(
+        ignored(outcome),
+        "a block after the slot of the store must be IGNORE: {outcome:?}"
+    );
+    assert!(!core.is_refused(&root(&c)), "the core must not keep it");
+    clock.set(walls[1]);
+    let (_, core) = commit_in_turns(core, &[&c]).await;
+    assert_eq!(u128::from(core.fork_choice().time_ms()), walls[1]);
+}
+
 /// The core returns after its runtime is gone: its slot timer does not stop it with a panic.
 #[test]
 fn the_core_returns_after_its_runtime_is_gone() {
@@ -1837,9 +2081,10 @@ async fn blocks_with_a_forged_signature_take_no_place_of_the_blocks_that_wait() 
     live.stop().await;
 }
 
-/// The proposer of `slot` in the lookahead of `post`, a state of epoch 0.
+/// The proposer of `slot` in the lookahead of `post`.
 fn scheduled(post: &State, slot: u64) -> u64 {
-    let at = usize::try_from(slot).unwrap();
+    let first = post.slot - post.slot % Minimal::slots_per_epoch();
+    let at = usize::try_from(slot - first).unwrap();
     *post
         .proposer_lookahead
         .get(at)
@@ -1847,7 +2092,7 @@ fn scheduled(post: &State, slot: u64) -> u64 {
 }
 
 /// The first slot far after `parent`. The core does not know the proposer of a block at such a
-/// slot before its walk, so a block of each active validator can wait.
+/// slot before its walk.
 fn far_after(parent: &Block) -> u64 {
     parent.message.slot + PRE_STATE_EPOCHS * Minimal::slots_per_epoch() + 1
 }
@@ -1860,6 +2105,22 @@ fn signed_by(block: &Block, slot: u64, proposer: u64, n: usize) -> Block {
     block.message.proposer_index = proposer;
     block.message.body.graffiti = Bytes32::repeat_byte(u8::try_from(n).unwrap() + 1);
     block
+}
+
+/// The core answers `block` at once: IGNORE, with no VerifyBls call. So `block` takes no place.
+async fn ignored_at_once(live: &Live, verify: &FakeVerify, block: &Block, what: &str) {
+    let checks = verify.calls().len();
+    let mut answer = live.serve(block).await;
+    let outcome = answer.try_recv().map(|served| served.outcome);
+    assert!(
+        outcome.as_ref().is_ok_and(ignored),
+        "{what}: the core must answer IGNORE at once: {outcome:?}"
+    );
+    assert_eq!(
+        verify.calls().len(),
+        checks,
+        "{what}: the core must make no VerifyBls call"
+    );
 }
 
 /// Signed blocks of other proposers do not take the place of the honest child. The call of the
@@ -1898,43 +2159,79 @@ async fn signed_blocks_of_other_proposers_leave_a_place_for_the_honest_child() {
 
 /// A proposer at one slot takes only its own places,
 /// [`MAX_HELD_BLOCKS_PER_PROPOSER_PER_SLOT`]. It signs one block more than that, and the last one
-/// is IGNORE at once. A block of another proposer at the same slot still waits. A block of the
-/// same proposer at the next slot waits too. The slots are far after the parent.
+/// is IGNORE at once. These blocks still wait:
+/// - a block of another proposer at the same slot;
+/// - a block of the same proposer at another slot.
+///
+/// The parents `p` and `q` are in epoch 1, on two chains with another randao mix, so they have other
+/// proposers in epoch 2. A block of the same proposer far after `p` takes no place.
 #[tokio::test(start_paused = true)]
 async fn a_proposer_past_its_places_takes_no_place_of_another_proposer() {
     let f = fixture();
-    let (p, post) = payload_block(&f, 0xaa, 1);
-    let (c, _) = full_child(&f, &p, &post, 0xab);
+    let epoch = Minimal::slots_per_epoch();
+    let anchor = f.core.state(&f.anchor.block_root).unwrap();
+    // A block of slot 1 with its own randao mix, and its child in epoch 1 with the payload `n`.
+    let chain = |mix, n| {
+        let (mut block, _) = payload_block(&f, 0xaa, 1);
+        block.message.body.randao_reveal = [mix; size_of::<BLSSignature>()];
+        let (block, post) = sealed(anchor, block, &f.config);
+        let (child, post) = empty_child(&f.config, &block, &post, epoch, n);
+        (block, child, post)
+    };
+    let (b, q, q_post) = chain(0, 0xae);
+    let in_lookahead = || epoch + 1..3 * epoch;
+    // A slot of epoch 2, and another slot of the same proposer on the chain of `p` only.
+    let slots = |post: &State| {
+        (2 * epoch..3 * epoch)
+            .flat_map(|slot| in_lookahead().map(move |other| (slot, other)))
+            .find(|&(slot, other)| {
+                let proposer = scheduled(post, slot);
+                slot != other
+                    && scheduled(post, other) == proposer
+                    && scheduled(&q_post, slot) != proposer
+            })
+    };
+    let (a, p, post, (slot, other)) = (1..=40)
+        .map(|mix| chain(mix, 0xab))
+        .find_map(|(a, p, post)| slots(&post).map(|slots| (a, p, post, slots)))
+        .expect("a proposer must have two slots");
+    let proposer = scheduled(&post, slot);
+    let (c, _) = full_child_at(&f.config, &p, &post, epoch + 1, 0xac);
+    let (d, _) = full_child_at(&f.config, &q, &q_post, epoch + 1, 0xad);
     let Fixture { core, config, .. } = f;
     let verify = FakeVerify::new(Answer::Valid);
-    let core = commit_all(core, &[&p], &verify).await;
+    let core = commit_all(core, &[&a, &b, &p, &q], &verify).await;
     let _frozen = freeze();
     let mut live = Live::start(core, &verify);
-    let mut answer = live.envelope(envelope_of(&p, &post, &config));
-    let call = live.call().await;
+    let mut envelopes = Vec::new();
+    let mut calls = Vec::new();
+    for (parent, post) in [(&p, &post), (&q, &q_post)] {
+        envelopes.push(live.envelope(envelope_of(parent, post, &config)));
+        calls.push(live.call().await);
+    }
 
-    let far = far_after(&p);
+    let far = signed_by(&c, far_after(&p), proposer, 0);
+    ignored_at_once(&live, &verify, &far, "a block far after its parent").await;
     let mut held = Vec::new();
     for n in 0..MAX_HELD_BLOCKS_PER_PROPOSER_PER_SLOT {
-        held.push(live.serve(&signed_by(&c, far, 1, n)).await);
+        held.push(live.serve(&signed_by(&c, slot, proposer, n)).await);
     }
-    let mut past = live.block(&signed_by(
-        &c,
-        far,
-        1,
-        MAX_HELD_BLOCKS_PER_PROPOSER_PER_SLOT,
-    ));
-    let outcome = soon(&mut past, "the block past the places of its proposer").await;
-    assert!(ignored(&outcome), "{outcome:?}");
-    held.push(live.serve(&signed_by(&c, far, 2, 0)).await);
-    held.push(live.serve(&signed_by(&c, far + 1, 1, 0)).await);
+    let past = signed_by(&c, slot, proposer, MAX_HELD_BLOCKS_PER_PROPOSER_PER_SLOT);
+    ignored_at_once(&live, &verify, &past, "a block past the places").await;
+    let on_q = signed_by(&d, slot, scheduled(&q_post, slot), 0);
+    held.push(live.serve(&on_q).await);
+    held.push(live.serve(&signed_by(&c, other, proposer, 0)).await);
     for answer in &mut held {
         waits(answer, "a block within the places of its proposer");
     }
 
-    call.answer(ElVerdict::NotVerified(Reason::Timeout));
-    let outcome = due(&mut answer, "the envelope").await;
-    assert!(ignored(&outcome), "{outcome:?}");
+    for call in calls {
+        call.answer(ElVerdict::NotVerified(Reason::Timeout));
+    }
+    for mut answer in envelopes {
+        let outcome = due(&mut answer, "an envelope").await;
+        assert!(ignored(&outcome), "{outcome:?}");
+    }
     live.stop().await;
 }
 
@@ -1990,60 +2287,79 @@ async fn exactly_the_cap_of_blocks_of_one_proposer_at_one_slot_waits() {
     assert!(!core.is_refused(&root(over)));
 }
 
-/// At most [`MAX_HELD_BLOCKS`] blocks wait in all. 32 proposers at slots far after the parent fill
-/// their places, and each of their blocks waits. Then no place is left: a block of one more
-/// proposer is IGNORE at once. Once the caller of a block that waits leaves, the block of that
-/// proposer waits.
+/// At most [`MAX_HELD_BLOCKS`] blocks wait in all. The calls of the payloads of three parents are
+/// out. The proposers of 32 slots after them fill their places, and each of their blocks waits. A
+/// block far after its parent takes no place. Then no place is left: a block of one more slot is
+/// IGNORE at once. Once the caller of a block that waits leaves, the block of that slot waits.
 #[tokio::test(start_paused = true)]
 async fn at_most_the_ceiling_of_blocks_of_all_proposers_waits() {
     let f = fixture();
-    let (p, post) = payload_block(&f, 0xae, 1);
-    let (c, _) = full_child(&f, &p, &post, 0xaf);
+    let mut parents = vec![payload_block(&f, 0xae, 1)];
+    for (slot, n) in [(16, 0xaf), (32, 0xb0)] {
+        let (parent, post) = parents.last().unwrap();
+        parents.push(empty_child(&f.config, parent, post, slot, n));
+    }
+    // The slots after each parent that its state has a proposer for, and one slot more.
+    let blocks: Vec<[Block; MAX_HELD_BLOCKS_PER_PROPOSER_PER_SLOT]> = parents
+        .iter()
+        .flat_map(|(parent, post)| {
+            let first = parent.message.slot + 1;
+            let (c, _) = full_child_at(&f.config, parent, post, first, 0xb6);
+            let end = post.slot - post.slot % Minimal::slots_per_epoch() + 16;
+            (first..end).map(move |slot| {
+                std::array::from_fn(|n| signed_by(&c, slot, scheduled(post, slot), n))
+            })
+        })
+        .take(33)
+        .collect();
+    let (over, blocks) = blocks.split_last().unwrap();
     let Fixture { core, config, .. } = f;
     let verify = FakeVerify::new(Answer::Valid);
-    let core = commit_all(core, &[&p], &verify).await;
+    let committed: Vec<&Block> = parents.iter().map(|(parent, _)| parent).collect();
+    let core = commit_all(core, &committed, &verify).await;
     let _frozen = freeze();
     let mut live = Live::start(core, &verify);
-    let mut answer = live.envelope(envelope_of(&p, &post, &config));
-    let call = live.call().await;
-
-    let far = far_after(&p);
-    let mut held = Vec::new();
-    for (slot, proposer) in (0..8).flat_map(|i| (0..4).map(move |proposer| (far + i, proposer))) {
-        for n in 0..MAX_HELD_BLOCKS_PER_PROPOSER_PER_SLOT {
-            let mut answer = live.serve(&signed_by(&c, slot, proposer, n)).await;
-            waits(&mut answer, "a block within the places of its proposer");
-            held.push(answer);
-        }
+    let mut envelopes = Vec::new();
+    let mut calls = Vec::new();
+    for (parent, post) in &parents {
+        envelopes.push(live.envelope(envelope_of(parent, post, &config)));
+        calls.push(live.call().await);
     }
-    assert_eq!(held.len(), MAX_HELD_BLOCKS, "32 proposers fill the ceiling");
-    let over = signed_by(&c, far + 8, 0, 0);
-    let mut past = live.block(&over);
-    let outcome = soon(&mut past, "the block past the ceiling").await;
-    assert!(ignored(&outcome), "{outcome:?}");
+
+    let far = signed_by(&blocks[0][0], far_after(&parents[0].0), 1, 0);
+    ignored_at_once(&live, &verify, &far, "a block far after its parent").await;
+    let mut held = Vec::new();
+    for block in blocks.iter().flatten() {
+        let mut answer = live.serve(block).await;
+        waits(&mut answer, "a block within the places of its proposer");
+        held.push(answer);
+    }
+    assert_eq!(held.len(), MAX_HELD_BLOCKS, "32 slots fill the ceiling");
+    ignored_at_once(&live, &verify, &over[0], "the block past the ceiling").await;
     drop(held.pop());
-    let mut again = live.serve(&over).await;
+    let mut again = live.serve(&over[0]).await;
     waits(&mut again, "the block in the place of a caller that left");
 
-    call.answer(ElVerdict::NotVerified(Reason::Timeout));
-    let outcome = due(&mut answer, "the envelope").await;
-    assert!(ignored(&outcome), "{outcome:?}");
+    for call in calls {
+        call.answer(ElVerdict::NotVerified(Reason::Timeout));
+    }
+    for mut answer in envelopes {
+        let outcome = due(&mut answer, "an envelope").await;
+        assert!(ignored(&outcome), "{outcome:?}");
+    }
     live.stop().await;
 }
 
-/// A block that waits makes one VerifyBls call. One child of `p` is at the next slot, and the
-/// other one is far after `p`. Each waits for the call of the payload of `p`. A second copy, and a
-/// copy with another signature, are IGNORE at once, with no VerifyBls call. After VALID, the first
-/// copy commits.
+/// A block that waits makes one VerifyBls call. The child `c` of `p` waits for the call of the
+/// payload of `p`. A second copy, and a copy with another signature, are IGNORE at once, with no
+/// VerifyBls call. So is each copy of a child far after `p`, which does not wait. After VALID, the
+/// first copy of `c` commits.
 #[tokio::test(start_paused = true)]
 async fn a_copy_of_a_block_that_waits_makes_no_verify_bls_call() {
     let f = fixture();
     let (p, post) = payload_block(&f, 0xb1, 1);
-    let far = p.message.slot + PRE_STATE_EPOCHS * Minimal::slots_per_epoch() + 1;
-    let children = [
-        full_child(&f, &p, &post, 0xb2).0,
-        full_child_at(&f.config, &p, &post, far, 0xb3).0,
-    ];
+    let (c, _) = full_child(&f, &p, &post, 0xb2);
+    let (far, _) = full_child_at(&f.config, &p, &post, far_after(&p), 0xb3);
     let Fixture { core, config, .. } = f;
     let verify = FakeVerify::new(Answer::Valid);
     let core = commit_all(core, &[&p], &verify).await;
@@ -2052,32 +2368,18 @@ async fn a_copy_of_a_block_that_waits_makes_no_verify_bls_call() {
     let mut answer = live.envelope(envelope_of(&p, &post, &config));
     let call = live.call().await;
 
-    let mut held = Vec::new();
-    for child in &children {
-        let slot = child.message.slot;
-        let mut first = live.serve(child).await;
-        waits(&mut first, "the first copy");
-        held.push(first);
-        let checks = verify.calls().len();
+    let mut first = live.serve(&c).await;
+    waits(&mut first, "the first copy");
+    for (child, what) in [(&c, "a second copy"), (&far, "a child far after p")] {
         let mut forged = child.clone();
         forged.signature = FORGED;
-        for copy in [child, &forged] {
-            let mut again = live.block(copy);
-            let outcome = soon(&mut again, "a second copy").await;
-            assert!(ignored(&outcome), "slot {slot}: {outcome:?}");
-            assert_eq!(
-                verify.calls().len(),
-                checks,
-                "slot {slot}: a second copy must make no VerifyBls call"
-            );
-        }
+        ignored_at_once(&live, &verify, child, what).await;
+        ignored_at_once(&live, &verify, &forged, what).await;
     }
 
     call.answer(ElVerdict::Valid);
     assert_eq!(due(&mut answer, "the envelope").await, verified(&p));
-    for (mut first, child) in held.into_iter().zip(&children) {
-        assert_eq!(due(&mut first, "the first copy").await, committed(child));
-    }
+    assert_eq!(due(&mut first, "the first copy").await, committed(&c));
     live.stop().await;
 }
 
@@ -2146,15 +2448,14 @@ async fn a_block_whose_caller_left_waits_again_for_another_caller() {
     live.stop().await;
 }
 
-/// A block far after its parent waits for the call of the parent's payload too, once its proposer
-/// signature passed, and costs no walk over the empty slots meanwhile. After VALID it walks and
-/// commits.
+/// A block far after its parent does not wait for the call of the payload of its parent. It is
+/// IGNORE at once, with no VerifyBls call and no walk over the empty slots, and the core keeps no
+/// refusal of it. After VALID, the same block walks and commits.
 #[tokio::test(start_paused = true)]
-async fn a_block_far_after_its_parent_waits_without_a_walk() {
+async fn a_block_far_after_its_parent_does_not_wait() {
     let f = fixture();
     let (p, post) = payload_block(&f, 0xa6, 1);
-    let far = p.message.slot + PRE_STATE_EPOCHS * Minimal::slots_per_epoch() + 1;
-    let (c, _) = full_child_at(&f.config, &p, &post, far, 0xa7);
+    let (c, _) = full_child_at(&f.config, &p, &post, far_after(&p), 0xa7);
     let Fixture { core, config, .. } = f;
     let verify = FakeVerify::new(Answer::Valid);
     let core = commit_all(core, &[&p], &verify).await;
@@ -2167,15 +2468,54 @@ async fn a_block_far_after_its_parent_waits_without_a_walk() {
     let mut live = Live::start(core, &verify);
     let mut answer = live.envelope(envelope_of(&p, &post, &config));
     let call = live.call().await;
-    let mut held = live.block(&c);
-    let mut gossip = live.gossip();
-    soon(&mut gossip, "a gossip item after the block").await;
-    waits(&mut held, "the block");
-    assert_eq!(walks.load(Ordering::SeqCst), 0, "no walk while it waits");
+    ignored_at_once(&live, &verify, &c, "the far block while the call is out").await;
+    assert_eq!(walks.load(Ordering::SeqCst), 0, "the core must not walk");
+
     call.answer(ElVerdict::Valid);
     assert_eq!(due(&mut answer, "the envelope").await, verified(&p));
-    assert_eq!(due(&mut held, "the block").await, committed(&c));
+    let mut again = live.block(&c);
+    assert_eq!(due(&mut again, "the block again").await, committed(&c));
     assert!(walks.load(Ordering::SeqCst) > 0);
+    live.stop().await;
+}
+
+/// One validator cannot take all places with blocks far after their parent. The call of the payload
+/// of `p` is out. One validator signs two blocks for each of 32 far slots, [`MAX_HELD_BLOCKS`] blocks
+/// in all. Each of them names the payload of `p`, and each one is IGNORE at once, with no VerifyBls
+/// call. The honest child `c` waits, and it commits after VALID.
+#[tokio::test(start_paused = true)]
+async fn blocks_of_one_validator_at_far_slots_leave_a_place_for_the_honest_child() {
+    let f = fixture();
+    let (p, post) = payload_block(&f, 0xa8, 1);
+    let (c, _) = full_child(&f, &p, &post, 0xa9);
+    let Fixture { core, config, .. } = f;
+    let verify = FakeVerify::new(Answer::Valid);
+    let core = commit_all(core, &[&p], &verify).await;
+    let _frozen = freeze();
+    let mut live = Live::start(core, &verify);
+    let mut answer = live.envelope(envelope_of(&p, &post, &config));
+    let call = live.call().await;
+
+    let checks = verify.calls().len();
+    let mut far = Vec::new();
+    for slot in far_after(&p)..far_after(&p) + 32 {
+        for n in 0..MAX_HELD_BLOCKS_PER_PROPOSER_PER_SLOT {
+            far.push(live.serve(&signed_by(&c, slot, 1, n)).await);
+        }
+    }
+    assert_eq!(far.len(), MAX_HELD_BLOCKS);
+    let far_checks = verify.calls().len() - checks;
+    let mut honest = live.serve(&c).await;
+    waits(&mut honest, "the honest child");
+    assert_eq!(far_checks, 0, "a far block must make no VerifyBls call");
+    for mut answer in far {
+        let outcome = soon(&mut answer, "a block at a far slot").await;
+        assert!(ignored(&outcome), "{outcome:?}");
+    }
+
+    call.answer(ElVerdict::Valid);
+    assert_eq!(due(&mut answer, "the envelope").await, verified(&p));
+    assert_eq!(due(&mut honest, "the honest child").await, committed(&c));
     live.stop().await;
 }
 
