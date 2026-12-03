@@ -212,10 +212,13 @@
 //! - `verify_execution_payload_envelope` on the post-state of the block, up to the engine. The
 //!   signature goes to cl-verify with the deadline of a block import, capped at the next slot
 //!   start; a failed check is REJECT, no verdict IGNORE.
-//! - cl-engine sends a call only while the EL's 6 s and its 0.5 s margin fit in the call's wait,
-//!   so a call that starts now reaches the EL by its send-by, 1.5 s from now
-//!   ([`new_payload_send_by`]). A send-by at or after the next slot start: IGNORE at once, as
-//!   TIMEOUT unsent. There is no call, nothing is recorded, and the envelope can come again.
+//! - cl-engine sends a call only while the EL's 6 s and its 0.5 s margin fit in the call's wait:
+//!   until its send-by, 1.5 s after its start with the default wait ([`new_payload_send_by`]). A
+//!   send-by at or after the next slot start: IGNORE at once, as TIMEOUT unsent. There is no call,
+//!   nothing is recorded, and the envelope can come again. This is best effort: the core checks it
+//!   when it admits the call, and the client's wait starts only when the task of the call first
+//!   runs. A delay between the two can move the send past the slot start. cl-engine still refuses
+//!   a send after the send-by of that wait.
 //!
 //! Else the newPayload call starts on the runtime of the core, off the core thread, with the
 //! whole wait of [`ChainCore::with_engine_timeout`] ([`DEFAULT_ENGINE_TIMEOUT`], 8 s): the next
@@ -225,8 +228,9 @@
 //! the task of the call writes nothing. In that turn the core applies it, fail closed:
 //!
 //! - the EL contradicted itself: IGNORE, and nothing is recorded (VALID, SYNCING or ACCEPTED,
-//!   INVALID and a timeout alike). A newPayload call queued in cl-engine before the sink halted
-//!   still reaches the EL: a wasted call, whose verdict is refused here;
+//!   INVALID and a timeout alike). A newPayload call queued in cl-engine before the sink halted,
+//!   or whose task started before and runs only now, still reaches the EL: a wasted call, whose
+//!   verdict is refused here;
 //! - the core records the verdict in its [`ExecutionStatuses`], the only writer of it. If the EL
 //!   has now contradicted itself, the envelope is IGNORE. Else only the table's permit
 //!   ([`ExecutionStatuses::permits_payload_import`]) imports it: INVALID is REJECT, and another
@@ -237,8 +241,9 @@
 //!   The verdict stays recorded.
 //!
 //! Then the payload is verified, the head and its forkchoiceUpdated follow in the same turn, and
-//! only then does the envelope get its answer. Its caller can have stopped waiting: the verdict
-//! is applied all the same.
+//! only then does the envelope get its answer. That turn does not tick: `on_tick` runs before
+//! `get_head` only at a block import, so this head is the one at the time of the last tick. The
+//! caller of the envelope can have stopped waiting: the verdict is applied all the same.
 //!
 //! A block whose bid builds on the FULL payload of a block whose call is out (the bid
 //! `parent_block_hash` is the payload of that call) waits for that verdict, as parent payload
@@ -247,9 +252,9 @@
 //! each block root once: a repeat, or a block past that, is IGNORE at once. A block that waits is
 //! neither answered nor refused meanwhile. After the verdict it goes through the block import
 //! again from the start, in a turn of its own after the other verdicts that landed and before
-//! the queues: after VALID, SYNCING or ACCEPTED it can commit,
-//! after INVALID or a timeout it is IGNORE, never REJECT. A block on a payload that is not
-//! verified and has no call out is IGNORE at once.
+//! the queues: after VALID, SYNCING or ACCEPTED it can commit, after INVALID or a timeout it is
+//! IGNORE, never REJECT. A block on a payload that is not verified and has no call out is IGNORE
+//! at once.
 //!
 //! An imported envelope makes its block's payload verified (VALID, or SYNCING or ACCEPTED: the
 //! table keeps which). A refused one changes nothing but the record of a verdict the EL gave,
@@ -260,8 +265,9 @@
 //!
 //! An EL contradiction (a VALID payload called INVALID, or the other way round) stays: the spec
 //! asks for manual intervention. From the answer that sets it, that envelope included, each
-//! envelope and block import is IGNORE before any state processing, VerifyBls or newPayload call,
-//! and each later verdict of a call still out is IGNORE.
+//! envelope and block import is IGNORE before any state processing or VerifyBls call, and starts
+//! no newPayload call. The task of a call that started before can still send it, and each later
+//! verdict of a call still out is IGNORE: nothing changes.
 //!
 //! Gossip commit is a queue kind only: the core answers each item IGNORE and changes nothing.
 
@@ -1090,7 +1096,8 @@ impl<E: Preset> ChainCore<E> {
         if let Err(e) = insert_verified_payload(&mut self.store, root) {
             return Outcome::Ignored(format!("fork choice: {e}"));
         }
-        // The head and its forkchoiceUpdated follow in this turn, before any later item.
+        // The head and its forkchoiceUpdated follow in this turn, before any later item. No tick
+        // here: `on_tick` runs only at a block import, so `get_head` reads the last store time.
         self.refresh();
         Outcome::PayloadVerified { block_root: root }
     }
