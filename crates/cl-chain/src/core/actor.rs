@@ -409,6 +409,9 @@ pub const MAX_NEW_PAYLOAD_CALLS: usize = 32;
 /// time of the store is ahead of the wall clock.
 pub const MAX_FUTURE_SLOTS: u64 = 1;
 
+/// The most slots that one turn ticks the fork choice store forward.
+pub const MAX_TICK_SLOTS_PER_TURN: u64 = 7_200;
+
 /// The most roots of refused blocks that the core keeps \[est\]. Past it, the root refused
 /// first goes.
 pub const MAX_REFUSED_ROOTS: usize = 1024;

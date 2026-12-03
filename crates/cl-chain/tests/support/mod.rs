@@ -23,7 +23,7 @@ use ssz_types::{FixedVector, ProgressiveVariableList, VariableList};
 use state_transition::accessors::get_domain;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use testkit::anchor::fixtures::{pinned_export, AnchorFiles};
 use testkit::anchor::load_anchor;
 use tokio::runtime::Handle;
@@ -340,18 +340,21 @@ pub fn clock_at(unix_ms: u128) -> UnixClock {
     Arc::new(move || unix_ms)
 }
 
-/// The system clock held at the start of its slot, on a chain whose genesis is `genesis_ms`
-/// (Unix milliseconds) with slots of `slot_ms`: it moves one whole slot at a time. The core
-/// waits for cl-verify only until the next slot start of its clock, so on the system clock a
-/// test would get a wait that depends on when it runs. This clock always leaves the whole slot.
-/// It is as far past the genesis of the fixture as the system clock.
+/// The slot of the fixture clock at the start of a test: after each block of the tests that use that
+/// clock. One turn of the core ticks fork choice from the anchor to it
+/// (`MAX_TICK_SLOTS_PER_TURN`). A store that is still behind has more turns with no event, and each
+/// turn takes an answer of the EL that a test can read.
+const FIXTURE_SLOT: u128 = 1_000;
+
+/// A clock at the start of slot [`FIXTURE_SLOT`], on a chain whose genesis is `genesis_ms` (Unix
+/// milliseconds) with slots of `slot_ms`. It moves with the system clock, one whole slot at a time.
+/// The core waits for cl-verify only until the next slot start of its clock, so on the system clock
+/// a test would get a wait that depends on when it runs. This clock always leaves the whole slot.
 pub fn slot_start_clock(genesis_ms: u128, slot_ms: u128) -> UnixClock {
+    let start = std::time::Instant::now();
     Arc::new(move || {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |since| since.as_millis());
-        let since = now.saturating_sub(genesis_ms);
-        genesis_ms + since - since % slot_ms
+        let slot = FIXTURE_SLOT + start.elapsed().as_millis() / slot_ms;
+        genesis_ms + slot * slot_ms
     })
 }
 
