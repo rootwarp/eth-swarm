@@ -1511,6 +1511,34 @@ async fn a_core_that_starts_with_a_wrong_clock_ticks_after_one_slot() {
     live.stop().await;
 }
 
+/// The timer of the core can end before the wall clock is at the slot start. Then the core does not
+/// tick, and it sends no forkchoiceUpdated. Once the wall clock is at the start of slot 2, the core
+/// ticks 1 ms later.
+#[tokio::test(start_paused = true)]
+async fn a_slot_timer_that_ends_before_the_slot_start_does_not_tick() {
+    let Boosted {
+        core, sent, starts, ..
+    } = Boosted::new().await;
+    let updates = sent.count();
+    let clock = SetClock::at(starts[0] - 1);
+    let _frozen = freeze();
+    let live = Live::start(
+        core.with_clock(clock.clock()),
+        &FakeVerify::new(Answer::Valid),
+    );
+    soon(&mut live.gossip(), "the core runs").await;
+    tokio::time::advance(ms(1)).await;
+    soon(&mut live.gossip(), "the timer ends").await;
+    assert_eq!(sent.count(), updates, "the core must not tick in slot 1");
+    clock.set(starts[0]);
+    tokio::time::advance(ms(1)).await;
+    until("the core must tick at the start of slot 2", || {
+        sent.last_head() == Some(hash(Q_PAYLOAD))
+    })
+    .await;
+    live.stop().await;
+}
+
 /// The core returns after its runtime is gone: its slot timer does not stop it with a panic.
 #[test]
 fn the_core_returns_after_its_runtime_is_gone() {

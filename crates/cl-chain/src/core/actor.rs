@@ -1012,7 +1012,12 @@ impl<E: Preset> ChainCore<E> {
                 Event::SlotStart => {
                     // Before the tick: a slot that starts during it gets a tick of its own.
                     slot_start = self.next_slot_start(runtime);
-                    self.refresh();
+                    // The timer can end before the wall clock is at the slot start. The store then
+                    // has no new slot to tick to.
+                    let next_slot = get_current_slot(&self.store).saturating_add(1);
+                    if self.check_slot(next_slot).is_ok() {
+                        self.refresh();
+                    }
                 }
                 Event::Item(Item::Import(item)) => {
                     self.answer_import(item, turn, verifier, runtime);
