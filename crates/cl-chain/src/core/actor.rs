@@ -1772,7 +1772,10 @@ impl<E: Preset> ChainCore<E> {
         let now = Instant::now();
         let slot_ms = self.config.slot_duration_ms();
         let left = to_next_slot((self.clock)(), self.genesis_time, slot_ms);
-        now + left.min(Duration::from_millis(slot_ms))
+        // Past the range of `Instant`, wait 1 s: a timer that is always due starves the queues.
+        now.checked_add(left.min(Duration::from_millis(slot_ms)))
+            .or_else(|| now.checked_add(Duration::from_secs(1)))
+            .unwrap_or(now)
     }
 
     /// The slot of the wall clock. `Err` (why, for the log) if `slot` is more than
