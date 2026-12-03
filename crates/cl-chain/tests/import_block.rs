@@ -34,8 +34,8 @@ use state_transition::StfError;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use support::{
-    anchored, assert_unchanged, fixture, import_one, import_with, proposer_set, some_envelope,
-    ungated_fixture, Answer, FakeVerify, PayloadVerified, QUEUE, VERIFY_TIMEOUT,
+    anchored, assert_head_stays, assert_unchanged, fixture, import_one, import_with, proposer_set,
+    some_envelope, ungated_fixture, Answer, FakeVerify, PayloadVerified, QUEUE, VERIFY_TIMEOUT,
 };
 use testkit::anchor::fixtures::{pinned_export, AnchorFiles};
 use testkit::anchor::load_anchor;
@@ -154,9 +154,15 @@ async fn queue_order() {
         envelope.await.unwrap(),
         import.await.unwrap(),
     );
-    assert_eq!(import.turn, 1, "the import must run first");
-    assert_eq!(envelope.turn, 2, "the envelope must run second");
-    assert_eq!(gossip.turn, 3, "the gossip item must run last");
+    // A slot start can take a turn between them.
+    assert!(
+        import.turn < envelope.turn,
+        "the import must run before the envelope"
+    );
+    assert!(
+        envelope.turn < gossip.turn,
+        "the gossip item must run after the envelope"
+    );
     assert!(matches!(import.outcome, Outcome::Committed { .. }));
     assert!(matches!(envelope.outcome, Outcome::Ignored(_)));
     assert!(matches!(gossip.outcome, Outcome::Ignored(_)));
@@ -399,6 +405,29 @@ async fn an_out_of_range_proposer_is_invalid_before_the_transition() {
     }
 }
 
+/// The proposer lookahead of the parent state has the proposer of slot 1, so a block of another
+/// validator costs no VerifyBls call. The core keeps no refusal of it.
+#[tokio::test]
+async fn a_block_of_another_proposer_is_invalid_before_cl_verify() {
+    let f = fixture();
+    let expected = f.block.message.proposer_index;
+    let mut block = f.block;
+    block.message.proposer_index = (expected + 1) % 8;
+    let block_root = block.message.tree_hash_root();
+    let wrong = Outcome::Invalid(StfError::WrongProposer {
+        block: block.message.proposer_index,
+        expected,
+    });
+    let (outcome, core, verify) = import_one(f.core, block, Answer::Valid).await;
+    assert_eq!(outcome, wrong);
+    assert!(
+        verify.calls().is_empty(),
+        "the block must not reach cl-verify"
+    );
+    assert!(!core.is_refused(&block_root), "the core must not keep it");
+    assert_unchanged(&core, f.anchor, block_root);
+}
+
 /// The wait of the fake cl-verify before each answer, in the shared deadline test.
 const STEP: Duration = Duration::from_millis(500);
 
@@ -610,7 +639,7 @@ async fn the_refused_roots_are_bounded_and_the_oldest_goes_first() {
     );
     drop(sender);
     let core = writer.join().unwrap();
-    assert_eq!(core.head(), f.anchor, "the head must stay the anchor");
+    assert_head_stays(&core, f.anchor);
 }
 
 /// A stub cl-verify that answers VALID for each set, behind the production client. An import

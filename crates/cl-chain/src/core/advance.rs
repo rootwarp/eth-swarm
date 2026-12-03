@@ -271,13 +271,13 @@ pub(crate) fn walk_slots<E: Preset>(
     Ok(gap)
 }
 
-/// The proposer of the block at `slot` on `state`, a state of the walk before that slot in
-/// the same epoch, or at the last slot of the epoch before. `get_beacon_proposer_index` on
-/// `state` is the proposer of `state.slot`, not of `slot`. So the entry is `slot` minus the
-/// first slot of the epoch of `state`, in `state.proposer_lookahead`. When the block opens an
-/// epoch, that is the entry `SLOTS_PER_EPOCH`: the first proposer of the next epoch, which
-/// `process_epoch` moves to entry 0. `Err` (why, for the log) if `slot` is not after the state,
-/// or the lookahead has no such entry: a fault of the state, not of the block.
+/// The proposer of the block at `slot` on `state`, a state before that slot in the same epoch or
+/// the epoch before: the state of a walk, or the pre-state of the parent.
+/// `get_beacon_proposer_index` on `state` is the proposer of `state.slot`, not of `slot`. So the
+/// entry is `slot` minus the first slot of the epoch of `state`, in `state.proposer_lookahead`. A
+/// block in the next epoch has an entry from `SLOTS_PER_EPOCH` on, which `process_epoch` moves to
+/// the front, so empty slots do not change it. `Err` (why, for the log) if `slot` is not after the
+/// state, or the lookahead has no such entry in the registry: no fault of the block.
 pub(crate) fn block_proposer<E: Preset>(
     state: &BeaconState<E>,
     slot: Slot,
@@ -287,6 +287,7 @@ pub(crate) fn block_proposer<E: Preset>(
         .filter(|_| slot > state.slot)
         .and_then(|at| usize::try_from(at).ok())
         .and_then(|at| state.proposer_lookahead.get(at).copied())
+        .filter(|index| usize::try_from(*index).is_ok_and(|at| at < state.validators.len()))
         .ok_or_else(|| {
             format!(
                 "the proposer lookahead of the state at slot {} has no proposer of slot {slot}",
@@ -397,6 +398,17 @@ mod tests {
             block_proposer(&state, 16).is_err(),
             "the lookahead has two epochs"
         );
+    }
+
+    /// A lookahead entry past the registry is a fault of the state, not of the block.
+    #[test]
+    fn a_lookahead_entry_past_the_registry_gives_no_proposer() {
+        let mut state = anchor_state();
+        let past = u64::try_from(state.validators.len()).unwrap();
+        for (entry, known) in [(past - 1, true), (past, false)] {
+            *state.proposer_lookahead.get_mut(1).unwrap() = entry;
+            assert_eq!(block_proposer(&state, 1).is_ok(), known, "entry {entry}");
+        }
     }
 
     #[test]
