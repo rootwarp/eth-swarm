@@ -213,7 +213,7 @@
 //!   start; a failed check is REJECT, no verdict IGNORE.
 //! - cl-engine sends a call only while the EL's 6 s and its 0.5 s margin fit in the call's wait,
 //!   so a call that starts now reaches the EL by its send-by, 1.5 s from now
-//!   ([`NEW_PAYLOAD_SEND_BY`]). A send-by at or after the next slot start: IGNORE at once, as
+//!   ([`new_payload_send_by`]). A send-by at or after the next slot start: IGNORE at once, as
 //!   TIMEOUT unsent. There is no call, nothing is recorded, and the envelope can come again.
 //!
 //! Else the newPayload call starts on the runtime of the core, off the core thread, with the
@@ -269,7 +269,7 @@ use super::advance::{
 use super::envelope::{record, EnvelopeHooks};
 use super::seen::Refused;
 use super::snapshot::{max_pre_states, Snapshots, PRE_STATE_EPOCHS};
-use crate::engine::client::{NewPayload, NEW_PAYLOAD_CALL_TIMEOUT, NEW_PAYLOAD_SEND_BY};
+use crate::engine::client::{new_payload_send_by, NewPayload, NEW_PAYLOAD_CALL_TIMEOUT};
 use crate::engine::fcu::{
     forkchoice_args, Bid, ForkchoiceArgs, ForkchoiceSink, ForkchoiceView, PayloadStatus,
     CUSTODY_COLUMN_BYTES,
@@ -320,7 +320,7 @@ pub const DEFAULT_VERIFY_TIMEOUT: Duration = Duration::from_secs(4);
 /// connection to cl-engine included. The call runs off the core thread, which is free at the
 /// next slot start, so the call can end after it: its verdict comes back as a later turn of the
 /// core (see [Envelope import](crate::core::actor#envelope-import)). A call starts only if
-/// cl-engine can still send it before the next slot start ([`NEW_PAYLOAD_SEND_BY`]).
+/// cl-engine can still send it before the next slot start ([`new_payload_send_by`]).
 pub const DEFAULT_ENGINE_TIMEOUT: Duration = NEW_PAYLOAD_CALL_TIMEOUT;
 
 /// The most blocks that wait for the verdict of a newPayload call that is out for the payload
@@ -773,7 +773,9 @@ impl<E: Preset> ChainCore<E> {
     }
 
     /// The same core where each newPayload call has `timeout` for the EL's verdict, off the core
-    /// thread: the core does not wait for it.
+    /// thread: the core does not wait for it. A call starts only if its send-by, for that wait, is
+    /// before the next slot start ([`new_payload_send_by`]). `NewPayloadClient` keeps its own wait,
+    /// [`DEFAULT_ENGINE_TIMEOUT`], so with a shorter `timeout` it can send a call after that.
     #[must_use]
     pub fn with_engine_timeout(mut self, timeout: Duration) -> Self {
         self.engine_timeout = timeout;
@@ -1403,7 +1405,8 @@ impl<E: Preset> ChainCore<E> {
         let (clock, genesis_time) = (&self.clock, self.genesis_time);
         let slot_ms = self.config.slot_duration_ms();
         // cl-engine can still send a call that starts now before the next slot start.
-        let in_time = || to_next_slot(clock(), genesis_time, slot_ms) > NEW_PAYLOAD_SEND_BY;
+        let send_by = new_payload_send_by(self.engine_timeout);
+        let in_time = || to_next_slot(clock(), genesis_time, slot_ms) > send_by;
         let hooks = EnvelopeHooks {
             verdict: &verdict,
             data,

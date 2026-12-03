@@ -736,13 +736,20 @@ pub const NEW_PAYLOAD_CALL_TIMEOUT: Duration = Duration::from_secs(8);
 /// the EL's wait ([`NEW_PAYLOAD_V5_TIMEOUT`]) and this margin fit inside the call's time left.
 pub const NEW_PAYLOAD_RESPONSE_MARGIN: Duration = Duration::from_millis(500);
 
-/// How long after its start a newPayload call can still reach the EL: the client's wait
-/// ([`NEW_PAYLOAD_CALL_TIMEOUT`]) less the EL's ([`NEW_PAYLOAD_V5_TIMEOUT`]) and cl-engine's
-/// margin ([`NEW_PAYLOAD_RESPONSE_MARGIN`]), 1.5 s. Later, cl-engine answers `TIMEOUT` unsent.
-/// The chain core starts a call only if this send-by is before the next slot start.
-pub const NEW_PAYLOAD_SEND_BY: Duration = NEW_PAYLOAD_CALL_TIMEOUT
-    .saturating_sub(NEW_PAYLOAD_V5_TIMEOUT)
-    .saturating_sub(NEW_PAYLOAD_RESPONSE_MARGIN);
+/// How long after its start a newPayload call of this client can still reach the EL: 1.5 s, the
+/// [`new_payload_send_by`] of its wait ([`NEW_PAYLOAD_CALL_TIMEOUT`]). Later, cl-engine answers
+/// `TIMEOUT` unsent.
+pub const NEW_PAYLOAD_SEND_BY: Duration = new_payload_send_by(NEW_PAYLOAD_CALL_TIMEOUT);
+
+/// How long after its start a newPayload call with the wait `wait` can still reach the EL: `wait`
+/// less the EL's ([`NEW_PAYLOAD_V5_TIMEOUT`]) and cl-engine's margin
+/// ([`NEW_PAYLOAD_RESPONSE_MARGIN`]), or zero. The chain core starts a call only if the send-by of
+/// its engine wait is before the next slot start.
+#[must_use]
+pub const fn new_payload_send_by(wait: Duration) -> Duration {
+    wait.saturating_sub(NEW_PAYLOAD_V5_TIMEOUT)
+        .saturating_sub(NEW_PAYLOAD_RESPONSE_MARGIN)
+}
 
 // The client gives up only after cl-engine's wait for the EL is over, and its margin.
 const _: () = assert!(
