@@ -287,8 +287,9 @@ enum Walk {
 /// - Finality makes the finalized payload of the last [`ExecutionStatuses::prune_finalized`] (the
 ///   `finalizedBlockHash`) and its ancestors valid. A `latestValidHash` equal to that payload is
 ///   the ordinary boundary above. An `INVALID` for that payload is an EL contradiction, and so is
-///   a walk that reaches it before the boundary: a `latestValidHash` strictly below it, or the
-///   zero hash. The zero hash finalizes no payload. An `INVALID` that answers a forkchoiceUpdated
+///   a walk that reaches it, or a payload at or below finality that a prune dropped or reached,
+///   before the boundary: a `latestValidHash` strictly below it, or the zero hash. The zero hash
+///   finalizes no payload. An `INVALID` that answers a forkchoiceUpdated, or a late newPayload,
 ///   for a payload that a prune at finality dropped, at or below the finalized payload, is one
 ///   too, also if that payload was recorded again, and records nothing
 ///   ([`ExecutionStatuses::record_head`]).
@@ -400,18 +401,33 @@ impl ExecutionStatuses {
             return self.status(&head);
         }
         // Finality before the table: a payload at or below it can be recorded again.
-        if matches!(
-            verdict,
-            ElVerdict::Invalid {
-                latest_valid_hash: Some(_)
-            }
-        ) && (self.finalized == Some(head) || self.finality.contains(&head))
-        {
-            self.contradiction = true;
+        if self.contradicts_finality(&head, verdict) {
             return self.status(&head);
         }
         self.get(&head)
             .and_then(|(_, parent)| self.record(head, parent, verdict))
+    }
+
+    /// Whether `verdict` is an `INVALID` with a `latestValidHash` for the payload `hash` at or
+    /// below finality, also if the table has that payload again. If so, it sets
+    /// [`Self::el_contradiction`], and the caller records nothing: [`Self::record`] would make the
+    /// payload `Invalid`. One for a payload above finality whose walk to the `latestValidHash`
+    /// reaches finality is for [`Self::record`], which sets the contradiction too.
+    pub(crate) fn contradicts_finality(&mut self, hash: &Hash32, verdict: &ElVerdict) -> bool {
+        let contradicts = matches!(
+            verdict,
+            ElVerdict::Invalid {
+                latest_valid_hash: Some(_)
+            }
+        ) && self.at_finality(hash);
+        self.contradiction |= contradicts;
+        contradicts
+    }
+
+    /// Whether the payload `hash` is known as at or below finality: the finalized one, or one that
+    /// a prune dropped or reached ([`Self::prune_finalized`]).
+    fn at_finality(&self, hash: &Hash32) -> bool {
+        self.finalized == Some(*hash) || self.finality.contains(hash)
     }
 
     /// The status of the payload `block_hash`, `None` if it has none.
@@ -622,7 +638,7 @@ impl ExecutionStatuses {
             if !zero && at == boundary {
                 break Walk::Found;
             }
-            if self.finalized == Some(at) {
+            if self.at_finality(&at) {
                 self.contradiction = true;
                 return;
             }

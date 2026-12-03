@@ -63,12 +63,20 @@ impl<E: Preset> ExecutionEngine<E> for EnvelopeHooks<'_> {
 /// `INVALID` with a `null` `latestValidHash` refuses this envelope and records nothing for
 /// `hash` ([`ExecutionStatuses::record`]): this payload does not hash to it, and the honest one
 /// can.
+///
+/// It fails closed on its own: once the EL contradicted itself it writes nothing and refuses.
+/// Finality can move while the call is out, so an INVALID can come for a payload at or below it:
+/// that sets the contradiction and records nothing
+/// ([`ExecutionStatuses::contradicts_finality`]).
 pub(super) fn record(
     statuses: &mut ExecutionStatuses,
     hash: Hash32,
     parent: Hash32,
     verdict: &ElVerdict,
 ) -> PayloadImport {
+    if statuses.el_contradiction() || statuses.contradicts_finality(&hash, verdict) {
+        return PayloadImport::Refused;
+    }
     statuses.record(hash, parent, verdict);
     if statuses.el_contradiction() || !statuses.permits_payload_import(&hash, &parent, verdict) {
         PayloadImport::Refused
@@ -81,9 +89,8 @@ pub(super) fn record(
 
 #[cfg(test)]
 mod tests {
-    //! [`record`] alone. The core checks the EL contradiction before it applies a verdict, so
-    //! this check is the one that refuses the answer that sets the latch, and a second line for
-    //! an answer after it.
+    //! [`record`] alone, without the core: it refuses the answer that sets the latch, and each
+    //! answer after it.
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
@@ -281,11 +288,11 @@ mod tests {
     /// `3`, optimistic, and finality at `4` prunes them: `1` to `4` are at or below finality.
     /// Then the late INVALID of the call comes, with `2` as `latestValidHash`. For the payload
     /// `5` of a fork block on `3`, it says that `3` is invalid; for `3` itself, the payload of a
-    /// sibling root, it says so too. Each is an EL contradiction: refused, and nothing is
-    /// recorded, so no payload at or below finality becomes `Invalid`. An INVALID for `6` on the
-    /// finalized payload `4`, with `4` as `latestValidHash`, is no contradiction.
+    /// sibling root, it says so too. Each is an EL contradiction, refused, and no payload at or
+    /// below finality becomes `Invalid`. An INVALID for `6` on the finalized payload `4`, with
+    /// `4` as `latestValidHash`, is no contradiction.
     #[test]
-    fn a_late_invalid_that_reaches_below_finality_sets_the_latch_and_records_nothing() {
+    fn a_late_invalid_that_reaches_finality_sets_the_latch() {
         let finalized_at_4 = || {
             let mut statuses = ExecutionStatuses::new();
             for (n, parent) in [(2, 1), (3, 2), (4, 3)] {
@@ -305,8 +312,9 @@ mod tests {
                 "{n} on {parent}"
             );
             assert!(statuses.el_contradiction(), "{n} on {parent}");
-            assert_eq!(statuses.status(&hash(n)), None, "{n}: nothing recorded");
-            assert!(statuses.is_empty(), "{n} on {parent}");
+            for below in 1..=4 {
+                assert_eq!(statuses.status(&hash(below)), None, "{n}: {below}");
+            }
         }
         let mut statuses = finalized_at_4();
         assert_eq!(

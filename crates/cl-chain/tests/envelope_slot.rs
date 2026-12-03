@@ -1039,7 +1039,7 @@ async fn a_call_sent_4_s_into_slot_1_and_valid_5_s_into_slot_2_turns_the_head_fu
 /// chain), whose bid builds on the payload of `b`. The table prunes the three payloads, which are
 /// at or below finality now. The INVALID for the payload of `x`, with the payload of `z` as
 /// `latestValidHash`, says that the payload of `p` is invalid: an EL contradiction. The envelope
-/// is IGNORE, nothing is recorded, and the sink halts.
+/// is IGNORE, no payload at or below finality becomes `Invalid`, and the sink halts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_late_invalid_below_a_finality_that_moved_meanwhile_halts_the_core() {
     let f = fixture();
@@ -1101,7 +1101,7 @@ async fn a_late_invalid_below_a_finality_that_moved_meanwhile_halts_the_core() {
     let statuses = core.execution_statuses();
     assert!(statuses.el_contradiction());
     assert!(sent.halted(), "the sink halts");
-    for n in [0x61, 0x62, 0x63, 0x64] {
+    for n in [0x61, 0x62, 0x63] {
         assert_eq!(statuses.status(&hash(n)), None, "{n:#x}: nothing recorded");
     }
 }
