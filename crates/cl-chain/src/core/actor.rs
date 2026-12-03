@@ -853,7 +853,7 @@ impl<E: Preset> ChainCore<E> {
 
     /// The same core with `edit` applied to its fork choice store. A test seam that stands for
     /// the handlers of the store (`fork_choice::testing`), for example for an anchor whose
-    /// envelope cannot verify. The head follows at the next commit or envelope import.
+    /// envelope cannot verify. The head follows at the next commit, envelope import or slot start.
     #[cfg(feature = "test-hooks")]
     #[must_use]
     pub fn with_fork_choice(mut self, edit: impl FnOnce(&mut Store<E>)) -> Self {

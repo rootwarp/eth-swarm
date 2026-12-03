@@ -34,8 +34,8 @@ use state_transition::StfError;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use support::{
-    anchored, assert_unchanged, fixture, import_one, import_with, proposer_set, some_envelope,
-    ungated_fixture, Answer, FakeVerify, PayloadVerified, QUEUE, VERIFY_TIMEOUT,
+    anchored, assert_head_stays, assert_unchanged, fixture, import_one, import_with, proposer_set,
+    some_envelope, ungated_fixture, Answer, FakeVerify, PayloadVerified, QUEUE, VERIFY_TIMEOUT,
 };
 use testkit::anchor::fixtures::{pinned_export, AnchorFiles};
 use testkit::anchor::load_anchor;
@@ -154,9 +154,15 @@ async fn queue_order() {
         envelope.await.unwrap(),
         import.await.unwrap(),
     );
-    assert_eq!(import.turn, 1, "the import must run first");
-    assert_eq!(envelope.turn, 2, "the envelope must run second");
-    assert_eq!(gossip.turn, 3, "the gossip item must run last");
+    // A slot start can take a turn between them.
+    assert!(
+        import.turn < envelope.turn,
+        "the import must run before the envelope"
+    );
+    assert!(
+        envelope.turn < gossip.turn,
+        "the gossip item must run after the envelope"
+    );
     assert!(matches!(import.outcome, Outcome::Committed { .. }));
     assert!(matches!(envelope.outcome, Outcome::Ignored(_)));
     assert!(matches!(gossip.outcome, Outcome::Ignored(_)));
@@ -633,7 +639,7 @@ async fn the_refused_roots_are_bounded_and_the_oldest_goes_first() {
     );
     drop(sender);
     let core = writer.join().unwrap();
-    assert_eq!(core.head(), f.anchor, "the head must stay the anchor");
+    assert_head_stays(&core, f.anchor);
 }
 
 /// A stub cl-verify that answers VALID for each set, behind the production client. An import

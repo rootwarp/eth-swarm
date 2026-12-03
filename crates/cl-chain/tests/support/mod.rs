@@ -254,9 +254,20 @@ pub async fn import_with<V: BlsVerifier + 'static>(
     (served.outcome, core)
 }
 
+/// The head of the core is the block of `anchor`. The payload status can differ: the fixture
+/// verifies the payload of the anchor with no new head, so a slot start in a slow test makes the
+/// head FULL.
+pub fn assert_head_stays(core: &ChainCore<Minimal>, anchor: Head) {
+    let head = Head {
+        payload_status: anchor.payload_status,
+        ..core.head()
+    };
+    assert_eq!(head, anchor, "the head must stay the anchor");
+}
+
 /// The core holds only the anchor: its head and its pre-state did not change.
 pub fn assert_unchanged(core: &ChainCore<Minimal>, anchor: Head, block_root: Root) {
-    assert_eq!(core.head(), anchor, "the head must stay the anchor");
+    assert_head_stays(core, anchor);
     assert_eq!(core.pre_states(), 1, "the core must hold only the anchor");
     assert!(
         core.state(&block_root).is_none(),

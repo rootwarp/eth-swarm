@@ -21,7 +21,8 @@ use state_transition::StfError;
 use std::sync::Arc;
 use std::time::Duration;
 use support::{
-    assert_unchanged, clock_at, fixture, import_one, slot_start, Answer, FakeVerify, Fixture, QUEUE,
+    assert_head_stays, assert_unchanged, clock_at, fixture, import_one, slot_start, Answer,
+    FakeVerify, Fixture, QUEUE,
 };
 use tokio::runtime::Handle;
 use tree_hash::TreeHash;
@@ -145,7 +146,7 @@ async fn a_far_future_block_is_ignored_without_the_slot_loop() {
     assert!(verify.calls().is_empty());
     drop(sender);
     let core = writer.join().unwrap();
-    assert_eq!(core.head(), anchor, "the head must stay the anchor");
+    assert_head_stays(&core, anchor);
 }
 
 #[tokio::test]
@@ -194,7 +195,7 @@ async fn a_block_far_from_its_parent_is_ignored_without_the_slot_loop() {
     );
     drop(sender);
     let core = writer.join().unwrap();
-    assert_eq!(core.head(), anchor, "the head must stay the anchor");
+    assert_head_stays(&core, anchor);
     assert!(
         !core.is_refused(&block_root),
         "the core must not keep the refusal of a block far from its parent"
