@@ -285,14 +285,13 @@
 //!   verified;
 //! - the lookahead of the parent pre-state does not reach the block slot: IGNORE at once, with no
 //!   VerifyBls call. Each validator could sign such a block and take its places. The block can
-//!   come again once the payload is verified;
+//!   come again once the payload is verified. Each block on the far-parent path is such a block. An
+//!   honest one is rare: its parent is more than [`PRE_STATE_EPOCHS`] epochs old, and the envelope
+//!   of that parent is late;
 //! - the same block waits already, or one of the two bounds leaves it no place: IGNORE at once,
 //!   with no VerifyBls call. This reads the unsigned message, so it only refuses;
 //! - the proposer signature. Only a block that passes it takes its place: a block that its proposer
 //!   did not sign takes none.
-//!
-//! A block on the far-parent path waits too, and the core does not know the proposer of its slot
-//! before the walk. So the bounds above are the only limit on such blocks.
 //!
 //! A block that waits is neither answered nor refused meanwhile. After the verdict it goes through
 //! the block import again from the start, in a turn of its own after the other verdicts that landed
@@ -383,11 +382,10 @@ pub const DEFAULT_ENGINE_TIMEOUT: Duration = NEW_PAYLOAD_CALL_TIMEOUT;
 /// they build on, across all calls and proposers \[est\]: a bound on their memory. It is the places
 /// of 32 pairs of a slot and a proposer ([`MAX_HELD_BLOCKS_PER_PROPOSER_PER_SLOT`]). A call is out
 /// for 8 s at most and a slot has one proposer, so an honest chain fills the places of a few pairs,
-/// and the cap of one pair binds first. A block near its parent waits only if its signer is the
-/// proposer of its slot, and that slot is after the parent: a validator takes places only for its
-/// own slots. The core does not know the proposer of a block far after its parent before the walk,
-/// so signed blocks of 32 pairs far after a parent can fill it. Past it, such a block is IGNORE at
-/// once, as a block on a payload that is not verified.
+/// and the cap of one pair binds first. A block waits only if its signer is the proposer of its slot
+/// in the lookahead of its parent, and that slot is after the parent: a validator takes places only
+/// for its own slots. Past it, such a block is IGNORE at once, as a block on a payload that is not
+/// verified.
 pub const MAX_HELD_BLOCKS: usize = 64;
 
 /// The most blocks of one proposer at one slot that wait for the verdict of a newPayload call,
@@ -1301,9 +1299,10 @@ impl<E: Preset> ChainCore<E> {
         let near =
             slot.saturating_sub(parent_state.slot) <= PRE_STATE_EPOCHS * E::slots_per_epoch();
         // With a call out for it, the block can wait, but it takes its place only once its
-        // proposer signed it. A block that has no place costs no VerifyBls call. A near block past
-        // the lookahead has none: each validator could sign such blocks and fill the places.
-        if unverified && ((near && scheduled.is_err()) || !self.can_wait(block_root, block)) {
+        // proposer signed it. A block that has no place costs no VerifyBls call. A block past the
+        // lookahead, and so each far one, has none: each validator could sign such blocks and fill
+        // the places.
+        if unverified && (scheduled.is_err() || !self.can_wait(block_root, block)) {
             return ignored();
         }
         let verdict = |sets: Vec<BlsSet>| verify(runtime, verifier, sets, deadline);
@@ -1380,10 +1379,6 @@ impl<E: Preset> ChainCore<E> {
             if let Some(stop) = signature_stop(&mut self.refused, block_root, block, reply, checked)
             {
                 return stop;
-            }
-            if unverified {
-                *waits = Some(block_root);
-                return ignored();
             }
             // The VerifyBls call can take up to the deadline: the slot of the walk is the slot of
             // the clock after it, so the block slot is checked again against that slot.
