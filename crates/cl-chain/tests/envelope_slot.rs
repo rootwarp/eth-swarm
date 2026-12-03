@@ -1567,6 +1567,32 @@ fn the_core_returns_after_its_runtime_is_gone() {
     assert_eq!(core.head().block_root, f.anchor.block_root);
 }
 
+/// The core runs also if the next slot start is past the range of the Tokio clock. That clock has
+/// 3 s left, and a slot has 6 s. The slot timer must not stop the core with a panic. It must not
+/// end at once each time, because then the core never serves its queue.
+#[tokio::test(start_paused = true)]
+async fn a_core_with_no_room_for_its_slot_timer_serves_its_queue() {
+    let start = Instant::now();
+    let left = (0..u64::BITS).rev().fold(Duration::ZERO, |left, bit| {
+        let more = left.saturating_add(secs(1 << bit));
+        start.checked_add(more).map_or(left, |_| more)
+    });
+    let f = fixture();
+    tokio::time::advance(left - secs(3)).await;
+    let (sender, queue) = queue::<Minimal>(QUEUE);
+    let mut answer = sender.gossip().unwrap();
+    // The core ends after that item, and it does not wait for its timer.
+    drop(sender);
+    let verify = FakeVerify::new(Answer::Valid);
+    let writer = f.core.spawn(queue, verify, Handle::current()).unwrap();
+    let served = within_wall(&mut answer, SOON).await;
+    assert!(
+        matches!(served, Some(Ok(_))),
+        "the core must serve its queue: {served:?}"
+    );
+    writer.join().expect("the core must not panic");
+}
+
 /// Fork choice does not go back with the wall clock. The store is 1 s into slot 2 when the clock
 /// goes back to slot 1. The core still commits a block of slot 2, and it still applies a late
 /// VALID. The time of the store stays.
@@ -1593,46 +1619,67 @@ async fn a_wall_clock_that_goes_back_does_not_take_fork_choice_back() {
     assert_eq!(u128::from(core.fork_choice().time_ms()), late);
 }
 
-/// A late VALID for a block that its own tick finalizes away is IGNORE. The call of `v` is out
-/// across the start of epoch 1. The verdict verifies the payload of `v`. Then the tick of the same
-/// turn makes `q`, a sibling of `v`, the finalized block (test seams stand for a chain that
-/// finalizes it), and the store drops `v`. The EL's VALID stays recorded.
+/// The answer to a late VALID follows the finalized chain after its own tick. The call of `v` is
+/// out across the start of epoch 1. The verdict verifies the payload of `v`. Then the tick of the
+/// same turn moves the finalized checkpoint (test seams stand for a chain that finalizes it). `q`
+/// is a sibling of `v`. The cases are:
+/// - `q` is finalized and justified: the store drops `v`, and the envelope is IGNORE;
+/// - `q` is finalized, and the anchor stays justified. Then the store cannot prune. It still holds
+///   `v`, and the envelope is IGNORE;
+/// - `v` is finalized, and the anchor stays justified: the payload is verified.
+///
+/// The EL's VALID stays recorded.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_late_valid_whose_tick_drops_its_block_is_ignored() {
-    let f = fixture();
-    let (q, _) = payload_block(&f, 0xce, 1);
-    let (v, v_post) = payload_block(&f, 0xcf, 2);
-    let clock = SetClock::at(slot_start(&f, 1) + 1000);
-    let epoch_1 = slot_start(&f, Minimal::slots_per_epoch());
-    let Fixture { core, config, .. } = f;
-    let verify = FakeVerify::new(Answer::Valid);
-    let core = commit_all(core.with_clock(clock.clock()), &[&q, &v], &verify).await;
-    let finalized = Checkpoint {
-        epoch: 1,
-        root: root(&q),
-    };
-    let core = core.with_fork_choice(|store| {
-        set_unrealized_justified_checkpoint(store, finalized.clone());
-        fork_choice::testing::set_unrealized_finalized_checkpoint(store, finalized.clone());
-    });
-    let mut live = Live::start(core, &verify);
-    let mut answer = live.envelope(envelope_of(&v, &v_post, &config));
-    let call = live.call().await;
-    clock.set(epoch_1);
-    call.answer(ElVerdict::Valid);
-    let outcome = due(&mut answer, "the envelope").await;
-    assert!(ignored(&outcome), "{outcome:?}");
+async fn a_late_valid_whose_tick_finalizes_another_chain_is_ignored() {
+    for (finalizes_v, justifies, holds_v) in [
+        (false, true, false),
+        (false, false, true),
+        (true, false, true),
+    ] {
+        let case = format!("finalizes v: {finalizes_v}, justifies: {justifies}");
+        let f = fixture();
+        let (q, _) = payload_block(&f, 0xce, 1);
+        let (v, v_post) = payload_block(&f, 0xcf, 2);
+        let clock = SetClock::at(slot_start(&f, 1) + 1000);
+        let epoch_1 = slot_start(&f, Minimal::slots_per_epoch());
+        let Fixture { core, config, .. } = f;
+        let verify = FakeVerify::new(Answer::Valid);
+        let core = commit_all(core.with_clock(clock.clock()), &[&q, &v], &verify).await;
+        let head = if finalizes_v { &v } else { &q };
+        let finalized = Checkpoint {
+            epoch: 1,
+            root: root(head),
+        };
+        let core = core.with_fork_choice(|store| {
+            if justifies {
+                set_unrealized_justified_checkpoint(store, finalized.clone());
+            }
+            fork_choice::testing::set_unrealized_finalized_checkpoint(store, finalized.clone());
+        });
+        let mut live = Live::start(core, &verify);
+        let mut answer = live.envelope(envelope_of(&v, &v_post, &config));
+        let call = live.call().await;
+        clock.set(epoch_1);
+        call.answer(ElVerdict::Valid);
+        let outcome = due(&mut answer, "the envelope").await;
+        if finalizes_v {
+            assert_eq!(outcome, verified(&v), "{case}");
+        } else {
+            assert!(ignored(&outcome), "{case}: {outcome:?}");
+        }
 
-    let core = live.stop().await;
-    let store = core.fork_choice();
-    assert_eq!(*store.finalized_checkpoint(), finalized);
-    assert!(store.block(root(&v)).is_none(), "the store must drop v");
-    assert!(!core.execution_statuses().el_contradiction());
-    assert_eq!(
-        core.execution_statuses().status(&hash(0xcf)),
-        Some(ExecutionStatus::Valid)
-    );
-    assert_eq!(core.head().block_root, root(&q));
+        let core = live.stop().await;
+        let store = core.fork_choice();
+        assert_eq!(*store.finalized_checkpoint(), finalized, "{case}");
+        assert_eq!(store.block(root(&v)).is_some(), holds_v, "{case}");
+        assert!(!core.execution_statuses().el_contradiction(), "{case}");
+        assert_eq!(
+            core.execution_statuses().status(&hash(0xcf)),
+            Some(ExecutionStatus::Valid),
+            "{case}"
+        );
+        assert_eq!(core.head().block_root, root(head), "{case}");
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2241,72 +2288,102 @@ async fn an_unsent_envelope_records_nothing() {
 // ---------------------------------------------------------------------------------------------
 // The blocks that the core refuses before they take a place.
 
-/// `core` answers each of `blocks` at once with the outcome of `answers`, with no VerifyBls call.
-/// It keeps no refusal of them. They name the payload of `envelope`, and they come two times:
-/// - while the newPayload call of `envelope` is out;
-/// - after that call ends with no verdict.
-async fn refuses_at_once(
+/// The core answers each block of `wrong` at once, with no VerifyBls call. Each block names the
+/// payload of its parent. The answer is IGNORE while that payload is not `verified`, and then the
+/// outcome in `wrong`. The same block on the EMPTY node of that parent, whose payload builds on
+/// `grandparent`, always gets the outcome in `wrong`.
+async fn answers_at_once(
+    live: &Live,
+    verify: &FakeVerify,
+    wrong: &[(Block, Outcome)],
+    grandparent: Hash32,
+    verified: bool,
+    when: &str,
+) {
+    let checks = verify.calls().len();
+    for (block, refused) in wrong {
+        let outcome = soon(&mut live.block(block), when).await;
+        if verified {
+            assert_eq!(outcome, *refused, "{when}");
+        } else {
+            assert!(ignored(&outcome), "{when}: {outcome:?}");
+        }
+        let mut on_empty = block.clone();
+        let bid = &mut on_empty.message.body.signed_execution_payload_bid;
+        bid.message.parent_block_hash = grandparent;
+        let outcome = soon(&mut live.block(&on_empty), when).await;
+        assert_eq!(outcome, *refused, "{when}: on the EMPTY node");
+    }
+    let calls = verify.calls().len();
+    assert_eq!(
+        calls, checks,
+        "{when}: the core must make no VerifyBls call"
+    );
+}
+
+/// The blocks of `wrong` are not valid children of their parent, whose envelope is `envelope`. The
+/// core answers them ([`answers_at_once`]) at three times:
+/// - before the newPayload call of `envelope`: IGNORE;
+/// - while that call is out: IGNORE, and the block takes no place. `honest`, a child on the same
+///   payload, waits, and it commits after VALID;
+/// - after VALID: the outcome in `wrong`.
+///
+/// The core keeps no refusal of them.
+async fn refuses_only_on_a_verified_payload(
     core: ChainCore<Minimal>,
     verify: &Arc<FakeVerify>,
-    envelope: &Envelope,
-    blocks: &[Block],
-    answers: &[Outcome],
+    envelope: Envelope,
+    honest: &Block,
+    wrong: &[(Block, Outcome)],
 ) {
     let _frozen = freeze();
     let mut live = Live::start(core, verify);
-    let mut answer = live.envelope(envelope.clone());
-    let mut call = Some(live.call().await);
-    for when in ["while the call is out", "after the call"] {
-        let checks = verify.calls().len();
-        for (block, expected) in blocks.iter().zip(answers) {
-            let mut refused = live.block(block);
-            assert_eq!(soon(&mut refused, when).await, *expected, "{when}");
-        }
-        let calls = verify.calls().len();
-        assert_eq!(
-            calls, checks,
-            "{when}: the core must make no VerifyBls call"
-        );
-        if let Some(call) = call.take() {
-            call.answer(ElVerdict::NotVerified(Reason::Timeout));
-            let outcome = due(&mut answer, "the envelope").await;
-            assert!(ignored(&outcome), "{outcome:?}");
-        }
-    }
+    let grandparent = envelope.message.payload.parent_hash;
+    let block_root = envelope.message.beacon_block_root;
+    answers_at_once(&live, verify, wrong, grandparent, false, "before the call").await;
+
+    let mut answer = live.envelope(envelope);
+    let call = live.call().await;
+    let when = "while the call is out";
+    answers_at_once(&live, verify, wrong, grandparent, false, when).await;
+    let mut held = live.serve(honest).await;
+    waits(&mut held, "the honest child");
+
+    call.answer(ElVerdict::Valid);
+    let outcome = due(&mut answer, "the envelope").await;
+    assert_eq!(outcome, Outcome::PayloadVerified { block_root });
+    let outcome = due(&mut held, "the honest child").await;
+    assert_eq!(outcome, committed(honest));
+    answers_at_once(&live, verify, wrong, grandparent, true, "after VALID").await;
+
     let core = live.stop().await;
-    for block in blocks {
+    for (block, _) in wrong {
         assert!(!core.is_refused(&root(block)), "the core must not keep it");
     }
 }
 
-/// A block of a slot up to the slot of its parent is REJECT at once, with no VerifyBls call. It
-/// takes no place, and the core keeps no refusal of it. The parent `p` is at slot 3, and the blocks
-/// are at slot 3 and at slot 2. They name the payload of `p`. The answer is the same while the call
-/// of that payload is out, and after the call ends with no verdict.
+/// A block of a slot up to the slot of its parent is REJECT only if the payload of its parent is
+/// not the question. The parent `p` is at slot 3, and the blocks are at slot 3 and at slot 2. They
+/// name the payload of `p`. The gossip rules ignore a block on a payload that is not verified
+/// before they compare the two slots.
 #[tokio::test(start_paused = true)]
-async fn a_block_up_to_the_slot_of_its_parent_is_invalid_before_verify_bls() {
+async fn a_block_up_to_the_slot_of_its_parent_is_invalid_only_on_a_verified_payload() {
     let f = fixture();
     let (a, a_post) = payload_block(&f, 0x81, 1);
     let (p, post) = empty_child(&f.config, &a, &a_post, 3, 0x82);
     let (c, _) = full_child_at(&f.config, &p, &post, 4, 0x83);
-    let old = [3, 2].map(|slot| signed_by(&c, slot, scheduled(&post, slot), 0));
-    let refused = old.each_ref().map(|block| {
-        Outcome::Invalid(StfError::BlockNotNewer {
-            block: block.message.slot,
+    let wrong = [3, 2].map(|slot| {
+        let refused = Outcome::Invalid(StfError::BlockNotNewer {
+            block: slot,
             latest: 3,
-        })
+        });
+        (signed_by(&c, slot, scheduled(&post, slot), 0), refused)
     });
     let Fixture { core, config, .. } = f;
     let verify = FakeVerify::new(Answer::Valid);
     let core = commit_all(core, &[&a, &p], &verify).await;
-    refuses_at_once(
-        core,
-        &verify,
-        &envelope_of(&p, &post, &config),
-        &old,
-        &refused,
-    )
-    .await;
+    let envelope = envelope_of(&p, &post, &config);
+    refuses_only_on_a_verified_payload(core, &verify, envelope, &c, &wrong).await;
 }
 
 /// A block at the first slot of the finalized epoch is IGNORE at once, with no VerifyBls call. So
@@ -2354,12 +2431,11 @@ async fn a_block_up_to_the_finalized_slot_is_ignored_before_verify_bls() {
     live.stop().await;
 }
 
-/// A signed block of a validator that is not the proposer of its slot is REJECT at once, with no
-/// VerifyBls call. It takes no place, and the core keeps no refusal of it. It names the payload of
-/// its parent `p`. The answer is the same while the call of that payload is out, and after the call
-/// ends with no verdict.
+/// A signed block of a validator that is not the proposer of its slot is REJECT only if the payload
+/// of its parent is not the question. The block names the payload of its parent `p`. The gossip
+/// rules ignore a block on a payload that is not verified before they read the expected proposer.
 #[tokio::test(start_paused = true)]
-async fn a_signed_block_of_another_proposer_takes_no_place() {
+async fn a_signed_block_of_another_proposer_is_invalid_only_on_a_verified_payload() {
     let f = fixture();
     let (p, post) = payload_block(&f, 0x87, 1);
     let (c, _) = full_child(&f, &p, &post, 0x88);
@@ -2373,7 +2449,7 @@ async fn a_signed_block_of_another_proposer_takes_no_place() {
     let verify = FakeVerify::new(Answer::Valid);
     let core = commit_all(core, &[&p], &verify).await;
     let envelope = envelope_of(&p, &post, &config);
-    refuses_at_once(core, &verify, &envelope, &[other], &[refused]).await;
+    refuses_only_on_a_verified_payload(core, &verify, envelope, &c, &[(other, refused)]).await;
 }
 
 /// A block waits only if the state of its parent has the proposer of its slot. The lookahead of
@@ -2410,7 +2486,7 @@ async fn a_block_past_the_proposer_lookahead_of_its_parent_does_not_wait() {
 /// One validator cannot take all places with blocks at past slots. The parent `p` is at slot 33,
 /// and the call of its payload is out. One validator signs two blocks for each slot from 1 to 32,
 /// [`MAX_HELD_BLOCKS`] blocks in all. Each of them names the payload of `p`. The honest child `c`
-/// still waits, and it commits after VALID. Each of the others is REJECT.
+/// still waits, and it commits after VALID. Each of the others is IGNORE at once.
 #[tokio::test(start_paused = true)]
 async fn blocks_of_one_validator_at_past_slots_leave_a_place_for_the_honest_child() {
     let f = fixture();
@@ -2436,7 +2512,7 @@ async fn blocks_of_one_validator_at_past_slots_leave_a_place_for_the_honest_chil
     waits(&mut honest, "the honest child");
     for mut answer in past {
         let outcome = soon(&mut answer, "a block at a past slot").await;
-        assert!(matches!(outcome, Outcome::Invalid(_)), "{outcome:?}");
+        assert!(ignored(&outcome), "{outcome:?}");
     }
 
     call.answer(ElVerdict::Valid);
