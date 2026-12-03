@@ -29,10 +29,17 @@
 //!   ([`ChainCore::with_clock`], the system clock if not set), or after the current slot of the
 //!   fork choice store at that clock (`on_tick` never goes back), which `on_block` refuses, or
 //!   the wall clock is before genesis: IGNORE;
+//! - the block slot is at or before the first slot of the finalized epoch of the store, which
+//!   `on_block` refuses: IGNORE;
 //! - the core committed the block, or it is the anchor: IGNORE;
 //! - the core refused the block before and kept the refusal: the same answer again;
 //! - the parent has no pre-state, in the LRU or else in the fork choice store (see
 //!   [Seen roots](#seen-roots)): IGNORE;
+//! - the block slot is at or before the slot of the parent block: INVALID, not kept;
+//! - the block slot is at most [`PRE_STATE_EPOCHS`] epochs of slots after the slot of the parent
+//!   pre-state, and `proposer_index` is another validator than the proposer of that slot in the
+//!   lookahead of that pre-state: INVALID, not kept. The lookahead ends with the epoch after the
+//!   one of the pre-state. Past it, the transition checks the proposer;
 //! - the block builds on the FULL payload of its parent (`get_parent_payload_status`: the bid's
 //!   `parent_block_hash` is the `block_hash` of the bid of the parent pre-state) and the fork
 //!   choice store has not verified that payload (`is_payload_verified`): IGNORE. If a newPayload
@@ -190,7 +197,9 @@
 //! verdict (the block can come again and get a verdict in time), a parent without a pre-state
 //! (it can come), a refused payload, a refusal from the EL's verdicts, the slot checks (the
 //! same block passes them once its slot comes, and they cost no slot loop and no VerifyBls
-//! call), a caller that stopped waiting, a far-parent proposer past the registry of
+//! call), a slot that is not after the finalized slot or the parent, or another proposer, found
+//! before the VerifyBls call (it costs nothing to find again, and an unsigned block must not push
+//! out a kept refusal), a caller that stopped waiting, a far-parent proposer past the registry of
 //! the parent pre-state or one that it shows slashed, exited or withdrawable, a fork of the
 //! parent pre-state or of the advanced state that is not the schedule fork, the admission
 //! budget, or a refusal of the walk: a later walk can start from a nearer state, or have more
@@ -259,10 +268,19 @@
 //! proposer index wait, so a proposer that equivocates takes no place of another one, and
 //! [`MAX_HELD_BLOCKS`] bounds the memory of all that wait. The order is:
 //!
+//! - the slot of the block and its proposer, as in each block import: a block at or before the
+//!   finalized slot or the slot of its parent, or of another validator than the proposer of its
+//!   slot, takes no place and costs no VerifyBls call;
+//! - the lookahead of the parent pre-state does not reach the block slot: IGNORE at once, with no
+//!   VerifyBls call. Each validator could sign such a block and take its places. The block can
+//!   come again once the payload is verified;
 //! - the same block waits already, or one of the two bounds leaves it no place: IGNORE at once,
 //!   with no VerifyBls call. This reads the unsigned message, so it only refuses;
 //! - the proposer signature. Only a block that passes it takes its place: a block that its proposer
 //!   did not sign takes none.
+//!
+//! A block on the far-parent path waits too, and the core does not know the proposer of its slot
+//! before the walk. So the bounds above are the only limit on such blocks.
 //!
 //! A block that waits is neither answered nor refused meanwhile. After the verdict it goes through
 //! the block import again from the start, in a turn of its own after the other verdicts that landed
@@ -349,9 +367,11 @@ pub const DEFAULT_ENGINE_TIMEOUT: Duration = NEW_PAYLOAD_CALL_TIMEOUT;
 /// they build on, across all calls and proposers \[est\]: a bound on their memory. It is the places
 /// of 32 pairs of a slot and a proposer ([`MAX_HELD_BLOCKS_PER_PROPOSER_PER_SLOT`]). A call is out
 /// for 8 s at most and a slot has one proposer, so an honest chain fills the places of a few pairs,
-/// and the cap of one pair binds first. The core does not check here that the signer is the
-/// proposer of the slot, so signed blocks of 32 pairs can fill it. Past it, such a block is IGNORE
-/// at once, as a block on a payload that is not verified.
+/// and the cap of one pair binds first. A block near its parent waits only if its signer is the
+/// proposer of its slot, and that slot is after the parent: a validator takes places only for its
+/// own slots. The core does not know the proposer of a block far after its parent before the walk,
+/// so signed blocks of 32 pairs far after a parent can fill it. Past it, such a block is IGNORE at
+/// once, as a block on a payload that is not verified.
 pub const MAX_HELD_BLOCKS: usize = 64;
 
 /// The most blocks of one proposer at one slot that wait for the verdict of a newPayload call,
@@ -1169,8 +1189,15 @@ impl<E: Preset> ChainCore<E> {
         let Some(gate) = self.gate.as_deref() else {
             return Outcome::Ignored("no payload gate is set".into());
         };
-        if let Err(why) = self.check_slot(block.message.slot) {
+        let slot = block.message.slot;
+        if let Err(why) = self.check_slot(slot) {
             return Outcome::Ignored(why);
+        }
+        let finalized_slot = E::start_slot_at_epoch(self.store.finalized_checkpoint().epoch);
+        if slot <= finalized_slot {
+            return Outcome::Ignored(format!(
+                "block slot {slot} is not after the finalized slot {finalized_slot}"
+            ));
         }
         let block_root = block.message.tree_hash_root();
         if self.committed.contains(&block_root) {
@@ -1186,6 +1213,29 @@ impl<E: Preset> ChainCore<E> {
         let Some(parent_state) = pre_state(&self.snapshots, &self.store, &parent) else {
             return Outcome::Ignored(format!("no pre-state for the parent {parent}"));
         };
+        // Two proofs about the message: its parent root fixes the slot of the parent block and the
+        // lookahead of the parent state. So an honest block has another root, whoever signed this
+        // one. Not kept: they cost no VerifyBls call to find again, and an unsigned message must
+        // not push out a kept refusal.
+        let parent_slot = parent_state.latest_block_header.slot;
+        if slot <= parent_slot {
+            return Outcome::Invalid(StfError::BlockNotNewer {
+                block: slot,
+                latest: parent_slot,
+            });
+        }
+        let proposer = block.message.proposer_index;
+        // `Err` past the lookahead: no proof, and the transition or the walk gives the proposer.
+        let scheduled = block_proposer(parent_state, slot);
+        if let Ok(expected) = scheduled {
+            // An index past the registry gets its own answer below.
+            if proposer != expected && in_registry(parent_state, proposer) {
+                return Outcome::Invalid(StfError::WrongProposer {
+                    block: proposer,
+                    expected,
+                });
+            }
+        }
         // The store alone: `payload_verified` is `false` for a parent that the LRU dropped.
         let unverified = bid.parent_block_hash
             == parent_state.latest_execution_payload_bid.block_hash
@@ -1195,17 +1245,17 @@ impl<E: Preset> ChainCore<E> {
                 "the payload of the parent {parent} is not verified"
             ))
         };
+        let near =
+            slot.saturating_sub(parent_state.slot) <= PRE_STATE_EPOCHS * E::slots_per_epoch();
         // With a call out for it, the block can wait, but it takes its place only once its
-        // proposer signed it. A block that has no place costs no VerifyBls call.
-        if unverified && !self.can_wait(block_root, block) {
+        // proposer signed it. A block that has no place costs no VerifyBls call. A near block past
+        // the lookahead has none: each validator could sign such blocks and fill the places.
+        if unverified && ((near && scheduled.is_err()) || !self.can_wait(block_root, block)) {
             return ignored();
         }
         let verdict = |sets: Vec<BlsSet>| verify(runtime, verifier, sets, deadline);
-        let slot = block.message.slot;
-        let proposer = block.message.proposer_index;
-        let window = PRE_STATE_EPOCHS * E::slots_per_epoch();
         let advanced;
-        let pre = if slot.saturating_sub(parent_state.slot) <= window {
+        let pre = if near {
             // The slot loop can add a validator, but not an active one: its activation waits
             // for the finality of a later epoch than the one that added it, and the loop has no
             // new attestations to finalize that epoch. So an index past the registry of the
