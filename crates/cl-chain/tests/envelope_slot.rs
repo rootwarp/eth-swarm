@@ -2304,15 +2304,17 @@ async fn a_block_up_to_the_slot_of_its_parent_is_invalid_before_verify_bls() {
     .await;
 }
 
-/// A block at the first slot of the finalized epoch is IGNORE at once, with no VerifyBls call. A
-/// block one slot later waits for the call of the payload of its parent `p`, and it commits after
-/// VALID. A test seam makes `p` the finalized block of epoch 1.
+/// A block at the first slot of the finalized epoch is IGNORE at once, with no VerifyBls call. So is
+/// a block of another proposer at that slot: the gossip rules ignore an old block before they read
+/// its proposer. A block one slot later waits for the call of the payload of its parent `p`, and it
+/// commits after VALID. A test seam makes `p` the finalized block of epoch 1.
 #[tokio::test(start_paused = true)]
 async fn a_block_up_to_the_finalized_slot_is_ignored_before_verify_bls() {
     let f = fixture();
     let finalized_slot = Minimal::slots_per_epoch();
     let (p, post) = payload_block(&f, 0x84, 1);
     let (at, _) = full_child_at(&f.config, &p, &post, finalized_slot, 0x85);
+    let other = signed_by(&at, finalized_slot, (at.message.proposer_index + 1) % 8, 0);
     let (after, _) = full_child_at(&f.config, &p, &post, finalized_slot + 1, 0x86);
     let Fixture { core, config, .. } = f;
     let verify = FakeVerify::new(Answer::Valid);
@@ -2330,9 +2332,11 @@ async fn a_block_up_to_the_finalized_slot_is_ignored_before_verify_bls() {
     let call = live.call().await;
 
     let checks = verify.calls().len();
-    let mut old = live.block(&at);
-    let outcome = soon(&mut old, "the block at the finalized slot").await;
-    assert!(ignored(&outcome), "{outcome:?}");
+    for block in [&at, &other] {
+        let mut old = live.block(block);
+        let outcome = soon(&mut old, "the block at the finalized slot").await;
+        assert!(ignored(&outcome), "{outcome:?}");
+    }
     let calls = verify.calls().len();
     assert_eq!(calls, checks, "the core must make no VerifyBls call");
     let mut next = live.serve(&after).await;
