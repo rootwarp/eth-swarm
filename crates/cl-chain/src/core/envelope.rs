@@ -1,49 +1,43 @@
 //! The hooks of `on_execution_payload_envelope` in an envelope import of the chain core
-//! ([`EnvelopeHooks`]): the core's data availability check, the envelope signature to
-//! cl-verify, and the payload to the EL through the core's [`NewPayload`] call. The core's
-//! [`ExecutionStatuses`] records the verdict.
+//! ([`EnvelopeHooks`]): the core's data availability check, and the envelope signature to
+//! cl-verify. The newPayload call does not run in the handler. The engine hook notes whether a
+//! call that starts now can still reach the EL before the next slot start, and refuses the
+//! import, so the store does not change. The core starts the call off its thread, and when the
+//! verdict comes back, [`record`] puts it into the core's [`ExecutionStatuses`] and says what it
+//! permits.
 
-use crate::engine::client::NewPayload;
-use crate::engine::verdict::{ElVerdict, ExecutionStatuses, Reason};
+use crate::engine::verdict::{ElVerdict, ExecutionStatuses};
 use crate::import::block::verify_sets;
 use crate::verify::client::BlsOutcome;
-use consensus_types::gloas::{BeaconState, ExecutionPayloadBid, ExecutionPayloadEnvelope};
-use consensus_types::primitives::Root;
+use consensus_types::gloas::BeaconState;
+use consensus_types::primitives::{Hash32, Root};
 use ethswarm_proto::verify::BlsSet;
 use fork_choice::{
     DataAvailability, DataAvailabilityCheck, ExecutionEngine, NewPayloadRequestRef, PayloadImport,
     SignatureVerifier,
 };
 use state_transition::{BackendError, Preset, SignatureSet};
-use std::cell::{Cell, RefCell};
-use std::time::Duration;
-use tokio::runtime::Handle;
+use std::cell::Cell;
 
 /// The hooks of one envelope import.
-pub(super) struct EnvelopeHooks<'a, E: Preset> {
+pub(super) struct EnvelopeHooks<'a> {
     /// One VerifyBls call, with the deadline of the import.
     pub(super) verdict: &'a dyn Fn(Vec<BlsSet>) -> BlsOutcome,
-    pub(super) engine: &'a dyn NewPayload<E>,
     pub(super) data: &'a dyn DataAvailabilityCheck,
-    /// The runtime of the core: the newPayload call runs on it, and the core thread waits.
-    pub(super) runtime: &'a Handle,
-    /// The wait for the EL's verdict, from the start of the call.
-    pub(super) timeout: Duration,
-    pub(super) envelope: &'a ExecutionPayloadEnvelope<E>,
-    /// The committed bid: `latest_execution_payload_bid` of the post-state of the block.
-    pub(super) bid: &'a ExecutionPayloadBid<E>,
-    pub(super) statuses: RefCell<&'a mut ExecutionStatuses>,
-    /// The EL's verdict, once the call is made.
-    pub(super) el: Cell<Option<ElVerdict>>,
+    /// `true` if a newPayload call that starts now can reach the EL before the next slot start.
+    pub(super) in_time: &'a dyn Fn() -> bool,
+    /// Set once the handler asks the engine, after each check before it passed: `Some(true)` if
+    /// the call can be sent in time.
+    pub(super) send: Cell<Option<bool>>,
 }
 
-impl<E: Preset> DataAvailabilityCheck for EnvelopeHooks<'_, E> {
+impl DataAvailabilityCheck for EnvelopeHooks<'_> {
     fn is_data_available(&self, beacon_block_root: Root) -> DataAvailability {
         self.data.is_data_available(beacon_block_root)
     }
 }
 
-impl<E: Preset> SignatureVerifier<E> for EnvelopeHooks<'_, E> {
+impl<E: Preset> SignatureVerifier<E> for EnvelopeHooks<'_> {
     fn verify_signature_sets(
         &self,
         state: &BeaconState<E>,
@@ -53,50 +47,57 @@ impl<E: Preset> SignatureVerifier<E> for EnvelopeHooks<'_, E> {
     }
 }
 
-impl<E: Preset> ExecutionEngine<E> for EnvelopeHooks<'_, E> {
-    /// Sends the envelope and its bid (the request is built from them again), records the
-    /// verdict, and permits the import only if the EL has not contradicted itself and the table
-    /// permits it. The wait covers the whole call, a connection to cl-engine included: no
-    /// answer within it is [`Reason::Timeout`], and the call is dropped. `INVALID` with a `null`
-    /// `latestValidHash` refuses this envelope and records nothing for its `block_hash`
-    /// ([`ExecutionStatuses::record`]): this payload does not hash to it, and the honest one can.
+impl<E: Preset> ExecutionEngine<E> for EnvelopeHooks<'_> {
+    /// Makes no call: notes whether one can be sent in time, and refuses the import. The core
+    /// makes the call off its thread, and inserts the payload once [`record`] permits it.
     fn verify_and_notify_new_payload(&self, _: &NewPayloadRequestRef<'_, E>) -> PayloadImport {
-        let call = self.engine.new_payload(self.envelope, self.bid);
-        let verdict = self.runtime.block_on(async {
-            tokio::time::timeout(self.timeout, call)
-                .await
-                .unwrap_or(ElVerdict::NotVerified(Reason::Timeout))
-        });
-        self.el.set(Some(verdict));
-        let payload = &self.envelope.payload;
-        let (hash, parent) = (payload.block_hash, payload.parent_hash);
-        let mut statuses = self.statuses.borrow_mut();
-        statuses.record(hash, parent, &verdict);
-        if statuses.el_contradiction() || !statuses.permits_payload_import(&hash, &parent, &verdict)
-        {
-            PayloadImport::Refused
-        } else if verdict == ElVerdict::Valid {
-            PayloadImport::Valid
-        } else {
-            PayloadImport::Optimistic
-        }
+        self.send.set(Some((self.in_time)()));
+        PayloadImport::Refused
+    }
+}
+
+/// Records the EL's `verdict` on the payload `hash` on `parent` in `statuses`, the core's table,
+/// and says what it permits: nothing if the EL has now contradicted itself or the table does not
+/// permit the import ([`ExecutionStatuses::permits_payload_import`]), else a VALID or an
+/// optimistic import. A timeout or another answer with no verdict records nothing.
+/// `INVALID` with a `null` `latestValidHash` refuses this envelope and records nothing for
+/// `hash` ([`ExecutionStatuses::record`]): this payload does not hash to it, and the honest one
+/// can.
+///
+/// It fails closed on its own: once the EL contradicted itself it writes nothing and refuses.
+/// Finality can move while the call is out, so an INVALID can come for a payload at or below it:
+/// that sets the contradiction and records nothing
+/// ([`ExecutionStatuses::contradicts_finality`]).
+pub(super) fn record(
+    statuses: &mut ExecutionStatuses,
+    hash: Hash32,
+    parent: Hash32,
+    verdict: &ElVerdict,
+) -> PayloadImport {
+    if statuses.el_contradiction() || statuses.contradicts_finality(&hash, verdict) {
+        return PayloadImport::Refused;
+    }
+    statuses.record(hash, parent, verdict);
+    if statuses.el_contradiction() || !statuses.permits_payload_import(&hash, &parent, verdict) {
+        PayloadImport::Refused
+    } else if *verdict == ElVerdict::Valid {
+        PayloadImport::Valid
+    } else {
+        PayloadImport::Optimistic
     }
 }
 
 #[cfg(test)]
 mod tests {
-    //! The hook alone. The core checks the EL contradiction before an envelope import and after
-    //! it, but the store takes the hook's answer in between. So the hook's own check is the one
-    //! that keeps a payload out of the store once the latch is set.
+    //! [`record`] alone, without the core: it refuses the answer that sets the latch, and each
+    //! answer after it.
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
-    use crate::engine::client::NewPayloadFuture;
     use crate::engine::verdict::ExecutionStatus;
     use consensus_types::gloas::{ExecutionPayload, ExecutionRequests};
-    use consensus_types::primitives::{Address, Hash32, B256, U256};
+    use consensus_types::primitives::{Address, B256, U256};
     use consensus_types::Minimal;
-    use fork_choice::DataAvailability;
     use ssz_types::typenum::Unsigned;
     use ssz_types::{FixedVector, ProgressiveVariableList, VariableList};
 
@@ -110,116 +111,85 @@ mod tests {
         ProgressiveVariableList::new(vec![]).unwrap()
     }
 
-    /// An envelope whose payload is `hash(n)` on the payload `hash(parent)`, and its bid.
-    fn envelope(n: u8, parent: u8) -> (ExecutionPayloadEnvelope<E>, ExecutionPayloadBid<E>) {
-        let payload = ExecutionPayload::<E> {
-            parent_hash: hash(parent),
+    /// The payload `hash(1)` on `hash(0)`.
+    fn payload() -> ExecutionPayload<E> {
+        ExecutionPayload::<E> {
+            parent_hash: hash(0),
             fee_recipient: Address::ZERO,
             state_root: B256::ZERO,
             receipts_root: B256::ZERO,
             logs_bloom: FixedVector::from_elem(0),
             prev_randao: B256::ZERO,
-            block_number: u64::from(n),
+            block_number: 1,
             gas_limit: 30_000_000,
             gas_used: 0,
-            timestamp: u64::from(n),
+            timestamp: 1,
             extra_data: VariableList::new(vec![]).unwrap(),
             base_fee_per_gas: U256::from(7u64),
-            block_hash: hash(n),
+            block_hash: hash(1),
             transactions: empty(),
             withdrawals: empty(),
             blob_gas_used: 0,
             excess_blob_gas: 0,
             block_access_list: empty(),
-            slot_number: u64::from(n),
+            slot_number: 1,
+        }
+    }
+
+    /// The engine hook makes no call and refuses the import, so the store does not change. It
+    /// notes whether the call can be sent in time, for the core to start it or not.
+    #[test]
+    fn the_engine_hook_refuses_the_import_and_notes_the_send_by() {
+        let payload = payload();
+        let requests = ExecutionRequests {
+            deposits: empty(),
+            withdrawals: empty(),
+            consolidations: empty(),
+            builder_deposits: empty(),
+            builder_exits: empty(),
         };
-        let bid = ExecutionPayloadBid {
-            parent_block_hash: payload.parent_hash,
-            parent_block_root: B256::ZERO,
-            block_hash: payload.block_hash,
-            prev_randao: payload.prev_randao,
-            fee_recipient: payload.fee_recipient,
-            gas_limit: payload.gas_limit,
-            builder_index: 0,
-            slot: payload.slot_number,
-            value: 0,
-            execution_payment: 0,
-            blob_kzg_commitments: empty(),
-            execution_requests_root: B256::ZERO,
-        };
-        let envelope = ExecutionPayloadEnvelope {
-            payload,
-            execution_requests: ExecutionRequests {
-                deposits: empty(),
-                withdrawals: empty(),
-                consolidations: empty(),
-                builder_deposits: empty(),
-                builder_exits: empty(),
-            },
-            builder_index: 0,
-            beacon_block_root: B256::repeat_byte(n),
+        let request = NewPayloadRequestRef {
+            execution_payload: &payload,
+            versioned_hashes: &[],
             parent_beacon_block_root: B256::ZERO,
+            execution_requests: &requests,
         };
-        (envelope, bid)
-    }
-
-    /// An EL that answers every call with one verdict.
-    struct Answers(ElVerdict);
-
-    impl NewPayload<E> for Answers {
-        fn new_payload<'a>(
-            &'a self,
-            _: &'a ExecutionPayloadEnvelope<E>,
-            _: &'a ExecutionPayloadBid<E>,
-        ) -> NewPayloadFuture<'a> {
-            let verdict = self.0;
-            Box::pin(async move { verdict })
+        let no_signature = |_: Vec<BlsSet>| BlsOutcome::NoVerdict("not asked".into());
+        let all = |_: Root| DataAvailability::Available;
+        for in_time in [true, false] {
+            let send = move || in_time;
+            let hooks = EnvelopeHooks {
+                verdict: &no_signature,
+                data: &Data(&all),
+                in_time: &send,
+                send: Cell::new(None),
+            };
+            assert_eq!(
+                ExecutionEngine::<E>::verify_and_notify_new_payload(&hooks, &request),
+                PayloadImport::Refused
+            );
+            assert_eq!(hooks.send.get(), Some(in_time));
         }
     }
 
-    struct Available;
+    /// A data availability check from a function.
+    struct Data<'a>(&'a dyn Fn(Root) -> DataAvailability);
 
-    impl DataAvailabilityCheck for Available {
-        fn is_data_available(&self, _: Root) -> DataAvailability {
-            DataAvailability::Available
+    impl DataAvailabilityCheck for Data<'_> {
+        fn is_data_available(&self, root: Root) -> DataAvailability {
+            (self.0)(root)
         }
     }
 
-    /// What the hook permits for the payload `hash(n)` on `hash(parent)` when the EL answers
+    /// What [`record`] permits for the payload `hash(n)` on `hash(parent)` when the EL answers
     /// `verdict`, with `statuses` as the core's table.
-    fn hook(
+    fn recorded(
         statuses: &mut ExecutionStatuses,
         n: u8,
         parent: u8,
         verdict: ElVerdict,
     ) -> PayloadImport {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .build()
-            .unwrap();
-        let (envelope, bid) = envelope(n, parent);
-        let no_signature = |_: Vec<BlsSet>| BlsOutcome::NoVerdict("not asked".into());
-        let engine = Answers(verdict);
-        let hooks = EnvelopeHooks {
-            verdict: &no_signature,
-            engine: &engine,
-            data: &Available,
-            runtime: runtime.handle(),
-            timeout: Duration::from_secs(8),
-            envelope: &envelope,
-            bid: &bid,
-            statuses: RefCell::new(statuses),
-            el: Cell::new(None),
-        };
-        let request = NewPayloadRequestRef {
-            execution_payload: &envelope.payload,
-            versioned_hashes: &[],
-            parent_beacon_block_root: envelope.parent_beacon_block_root,
-            execution_requests: &envelope.execution_requests,
-        };
-        let import = hooks.verify_and_notify_new_payload(&request);
-        assert_eq!(hooks.el.get(), Some(verdict), "the hook keeps the verdict");
-        import
+        record(statuses, hash(n), hash(parent), &verdict)
     }
 
     /// A table whose EL has contradicted itself: it called the VALID payload `hash(1)` INVALID.
@@ -234,7 +204,7 @@ mod tests {
         statuses
     }
 
-    /// The latch is set while the newPayload call is out (here, before the hook runs, which the
+    /// The latch is set while the newPayload call is out (here, before the record, which the
     /// core's own check would stop). A VALID or SYNCING answer that comes after it is refused,
     /// although the table's gate alone would permit it: the payload and its parent are not
     /// `Invalid`.
@@ -244,7 +214,7 @@ mod tests {
             let mut statuses = contradicted();
             assert!(statuses.permits_payload_import(&hash(5), &hash(4), &verdict));
             assert_eq!(
-                hook(&mut statuses, 5, 4, verdict),
+                recorded(&mut statuses, 5, 4, verdict),
                 PayloadImport::Refused,
                 "{verdict:?}"
             );
@@ -259,7 +229,10 @@ mod tests {
         let invalid = ElVerdict::Invalid {
             latest_valid_hash: Some(hash(4)),
         };
-        assert_eq!(hook(&mut statuses, 5, 4, invalid), PayloadImport::Refused);
+        assert_eq!(
+            recorded(&mut statuses, 5, 4, invalid),
+            PayloadImport::Refused
+        );
         assert!(statuses.el_contradiction());
     }
 
@@ -279,11 +252,76 @@ mod tests {
         statuses.record(hash(3), hash(2), &invalid);
         assert!(!statuses.el_contradiction());
         assert_eq!(
-            hook(&mut statuses, 2, 1, ElVerdict::Valid),
+            recorded(&mut statuses, 2, 1, ElVerdict::Valid),
             PayloadImport::Refused
         );
         assert!(statuses.el_contradiction(), "the VALID set the latch");
         assert_eq!(statuses.status(&hash(2)), Some(ExecutionStatus::Valid));
         assert!(statuses.permits_payload_import(&hash(2), &hash(1), &ElVerdict::Valid));
+    }
+
+    /// After the latch, [`record`] alone refuses each answer and writes nothing to the table:
+    /// VALID, SYNCING and INVALID alike.
+    #[test]
+    fn after_the_latch_record_writes_nothing() {
+        let invalid = ElVerdict::Invalid {
+            latest_valid_hash: Some(hash(4)),
+        };
+        for verdict in [ElVerdict::Valid, ElVerdict::Optimistic, invalid] {
+            let mut statuses = contradicted();
+            assert_eq!(
+                recorded(&mut statuses, 5, 4, verdict),
+                PayloadImport::Refused,
+                "{verdict:?}"
+            );
+            assert_eq!(
+                statuses.status(&hash(5)),
+                None,
+                "{verdict:?}: nothing written"
+            );
+            assert_eq!(statuses.len(), 1, "{verdict:?}");
+            assert!(statuses.el_contradiction());
+        }
+    }
+
+    /// Finality moves while a newPayload call is out. The table has `2`, `3` on `2` and `4` on
+    /// `3`, optimistic, and finality at `4` prunes them: `1` to `4` are at or below finality.
+    /// Then the late INVALID of the call comes, with `2` as `latestValidHash`. For the payload
+    /// `5` of a fork block on `3`, it says that `3` is invalid; for `3` itself, the payload of a
+    /// sibling root, it says so too. Each is an EL contradiction, refused, and no payload at or
+    /// below finality becomes `Invalid`. An INVALID for `6` on the finalized payload `4`, with
+    /// `4` as `latestValidHash`, is no contradiction.
+    #[test]
+    fn a_late_invalid_that_reaches_finality_sets_the_latch() {
+        let finalized_at_4 = || {
+            let mut statuses = ExecutionStatuses::new();
+            for (n, parent) in [(2, 1), (3, 2), (4, 3)] {
+                statuses.record(hash(n), hash(parent), &ElVerdict::Optimistic);
+            }
+            assert_eq!(statuses.prune_finalized(&hash(4)), 3);
+            statuses
+        };
+        let invalid = |n| ElVerdict::Invalid {
+            latest_valid_hash: Some(hash(n)),
+        };
+        for (n, parent) in [(5, 3), (3, 2)] {
+            let mut statuses = finalized_at_4();
+            assert_eq!(
+                recorded(&mut statuses, n, parent, invalid(2)),
+                PayloadImport::Refused,
+                "{n} on {parent}"
+            );
+            assert!(statuses.el_contradiction(), "{n} on {parent}");
+            for below in 1..=4 {
+                assert_eq!(statuses.status(&hash(below)), None, "{n}: {below}");
+            }
+        }
+        let mut statuses = finalized_at_4();
+        assert_eq!(
+            recorded(&mut statuses, 6, 4, invalid(4)),
+            PayloadImport::Refused
+        );
+        assert!(!statuses.el_contradiction());
+        assert_eq!(statuses.status(&hash(6)), Some(ExecutionStatus::Invalid));
     }
 }

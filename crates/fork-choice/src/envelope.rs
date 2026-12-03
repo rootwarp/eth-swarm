@@ -24,9 +24,15 @@
 //!
 //! A failed call leaves the store as it was: the handler changes the store only after each
 //! check and each hook passed. Gb is `gloas/beacon-chain.md`.
+//!
+//! A caller whose engine answers later ([`insert_verified_payload`]) runs the handler with an
+//! engine hook that refuses the import while the call is out, and inserts the root once the
+//! answer permits it.
 
 use crate::attestations::SignatureVerifier;
-use crate::store::{compute_time_at_slot_ms, milliseconds_to_seconds, seconds_to_milliseconds};
+use crate::store::{
+    compute_time_at_slot_ms, get_checkpoint_block, milliseconds_to_seconds, seconds_to_milliseconds,
+};
 use crate::{EnvelopeError, Error, Store};
 use consensus_types::gloas::{
     BeaconState, ExecutionPayload, ExecutionPayloadEnvelope, ExecutionRequests,
@@ -320,6 +326,32 @@ where
         return Err(Error::DataUnavailable(root));
     }
     verify_execution_payload_envelope(state, signed_envelope, store.slot_duration_ms, hooks)?;
+    store.payloads.insert(root);
+    Ok(())
+}
+
+/// Not a spec function: the last step of [`on_execution_payload_envelope`], for a caller whose
+/// execution engine answers after the handler returned. The caller ran the handler with an
+/// engine hook that refused the import while the call was out, so data availability and every
+/// check of [`verify_execution_payload_envelope`] before the engine passed for the envelope of
+/// block `root`. Once the engine's answer permits the import, this puts `root` into
+/// `store.payloads`, as the handler does.
+///
+/// The answer can come after the store moved on. So the block must still be one that head
+/// selection reads: a block of the store ([`Store::block`]) that descends from the finalized
+/// checkpoint block. Else this fails ([`Error::UnknownBlock`], also for a block that a prune
+/// dropped, or [`Error::NotFinalizedDescendant`]) and the store does not change. The handler
+/// itself takes a dropped block too, as the spec's store keeps every block.
+pub fn insert_verified_payload<E: Preset>(store: &mut Store<E>, root: Root) -> Result<(), Error> {
+    store.get_block(root)?;
+    let finalized = &store.finalized_checkpoint;
+    let checkpoint_block = get_checkpoint_block(store, root, finalized.epoch)?;
+    if checkpoint_block != finalized.root {
+        return Err(Error::NotFinalizedDescendant {
+            finalized: finalized.root,
+            checkpoint_block,
+        });
+    }
     store.payloads.insert(root);
     Ok(())
 }

@@ -1,0 +1,1527 @@
+//! Envelope import at the slot boundary. The chain core waits for cl-verify only until the next
+//! slot start of its wall clock, and it does not wait for the EL on its own thread. A newPayload
+//! call that can still be sent before the next slot start runs off the core, and its verdict
+//! comes back to the core as a later turn, fail closed. A call that cannot be sent in time is not
+//! made: its envelope is IGNORE and can come again.
+//!
+//! The EL here is a scripted newPayload call: the test answers each call by hand, or never. A
+//! test on the paused clock holds the Tokio clock still (`freeze`), moves it by hand, bounds each
+//! wait in wall-clock time, and gives the core a clock that moves with it (`tokio_clock`). The
+//! other tests run in real time, on the fixture clock, which leaves the core the whole slot.
+//! Slots are 6 s long (the minimal config), so the 8 s engine wait outlasts a whole slot.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+#[allow(dead_code)]
+#[path = "support/el.rs"]
+mod el;
+#[allow(dead_code)]
+mod support;
+
+use cl_chain::core::snapshot::PRE_STATE_EPOCHS;
+use cl_chain::core::{
+    queue, ChainCore, CoreSender, Head, Outcome, Served, MAX_HELD_BLOCKS, MAX_NEW_PAYLOAD_CALLS,
+};
+use cl_chain::engine::client::{FcuOutcome, NewPayload, NewPayloadFuture};
+use cl_chain::engine::fcu::{ForkchoiceArgs, ForkchoiceSink, PayloadStatus, CUSTODY_COLUMN_BYTES};
+use cl_chain::engine::verdict::{map_json, ElVerdict, ExecutionStatus, Reason};
+use cl_chain::verify::client::{BlsOutcome, BlsVerifier};
+use consensus_types::gloas::{Checkpoint, ExecutionPayloadBid, ExecutionPayloadEnvelope};
+use consensus_types::primitives::{BLSSignature, Bytes32, Hash32};
+use consensus_types::{EthSpec, Minimal};
+use el::{
+    commit_all, empty_child, freeze, full_child, full_child_at, hash, payload_block, root,
+    within_wall, Block, Data, Envelope, State, WALL_LIMIT,
+};
+use ethswarm_proto::verify::BlsSet;
+use fork_choice::{is_payload_verified, DataAvailability};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use support::{
+    envelope_of, fixture, slot_start, tokio_clock, Answer, FakeVerify, Fixture, SetClock, QUEUE,
+};
+use tokio::runtime::Handle;
+use tokio::sync::{mpsc, oneshot, Notify};
+use tokio::time::Instant;
+
+/// Wall-clock time for an answer that must come at once: well under the 8 s engine wait, so a
+/// core that still waits for the EL on its own thread does not give it.
+const SOON: Duration = Duration::from_secs(3);
+
+/// Wall-clock time a test waits to see that an answer does not come.
+const QUIET: Duration = Duration::from_millis(300);
+
+fn secs(s: u64) -> Duration {
+    Duration::from_secs(s)
+}
+
+fn ms(ms: u64) -> Duration {
+    Duration::from_millis(ms)
+}
+
+// ---------------------------------------------------------------------------------------------
+// The scripted EL and a running core.
+
+/// A newPayload call that reached the scripted EL: its payload hash, and where its verdict goes.
+struct Call {
+    hash: Hash32,
+    verdict: oneshot::Sender<ElVerdict>,
+}
+
+impl Call {
+    /// Answers the call with `verdict`.
+    fn answer(self, verdict: ElVerdict) {
+        let _ = self.verdict.send(verdict);
+    }
+}
+
+/// An EL that the test answers by hand. Each call goes to the test. A call whose answer the test
+/// drops never answers. `answered` counts the calls whose answer the call's task has taken.
+struct Scripted {
+    calls: mpsc::UnboundedSender<Call>,
+    answered: Arc<AtomicUsize>,
+}
+
+impl NewPayload<Minimal> for Scripted {
+    fn new_payload<'a>(
+        &'a self,
+        envelope: &'a ExecutionPayloadEnvelope<Minimal>,
+        _: &'a ExecutionPayloadBid<Minimal>,
+    ) -> NewPayloadFuture<'a> {
+        let (verdict, answer) = oneshot::channel();
+        let _ = self.calls.send(Call {
+            hash: envelope.payload.block_hash,
+            verdict,
+        });
+        let answered = Arc::clone(&self.answered);
+        Box::pin(async move {
+            match answer.await {
+                Ok(verdict) => {
+                    answered.fetch_add(1, Ordering::SeqCst);
+                    verdict
+                }
+                Err(_) => std::future::pending().await,
+            }
+        })
+    }
+}
+
+/// A running core whose queues the test keeps, and the calls of its scripted EL.
+struct Live {
+    sender: CoreSender<Minimal>,
+    writer: std::thread::JoinHandle<ChainCore<Minimal>>,
+    calls: mpsc::UnboundedReceiver<Call>,
+    answered: Arc<AtomicUsize>,
+}
+
+impl Live {
+    /// Spawns `core` with available data and the scripted EL, its engine wait (8 s by
+    /// default), and `verify` as cl-verify.
+    fn start<V: BlsVerifier + 'static>(core: ChainCore<Minimal>, verify: &Arc<V>) -> Self {
+        let (calls_tx, calls) = mpsc::unbounded_channel();
+        let answered = Arc::new(AtomicUsize::new(0));
+        let el = Scripted {
+            calls: calls_tx,
+            answered: Arc::clone(&answered),
+        };
+        let (sender, queue) = queue::<Minimal>(QUEUE);
+        let writer = core
+            .with_data_availability(Data(DataAvailability::Available))
+            .with_engine(el)
+            .spawn(queue, Arc::clone(verify), Handle::current())
+            .unwrap();
+        Self {
+            sender,
+            writer,
+            calls,
+            answered,
+        }
+    }
+
+    /// Lets the runtime run until the tasks of `n` calls in all have taken their answer. On the
+    /// paused clock, where the core's runtime has one thread, the task of a call also sends its
+    /// verdict to the core in that poll.
+    async fn answered(&self, n: usize) {
+        until("the call takes its answer", || {
+            self.answered.load(Ordering::SeqCst) >= n
+        })
+        .await;
+    }
+
+    fn envelope(&self, envelope: Envelope) -> oneshot::Receiver<Served> {
+        self.sender
+            .envelope(envelope)
+            .expect("the envelope queue must have room")
+    }
+
+    fn block(&self, block: &Block) -> oneshot::Receiver<Served> {
+        self.sender
+            .import(block.clone())
+            .expect("the import queue must have room")
+    }
+
+    fn gossip(&self) -> oneshot::Receiver<Served> {
+        self.sender
+            .gossip()
+            .expect("the gossip queue must have room")
+    }
+
+    /// The next newPayload call, which must reach the EL soon.
+    async fn call(&mut self) -> Call {
+        within_wall(self.calls.recv(), SOON)
+            .await
+            .flatten()
+            .expect("a newPayload call must reach the EL soon: the core still waits")
+    }
+
+    /// No newPayload call reached the EL since the last one the test took.
+    fn no_call(&mut self) {
+        assert!(
+            self.calls.try_recv().is_err(),
+            "no newPayload call may reach the EL"
+        );
+    }
+
+    /// Drops the queues and joins the writer, which returns once no call is out.
+    async fn stop(self) -> ChainCore<Minimal> {
+        let Self {
+            sender,
+            writer,
+            calls,
+            ..
+        } = self;
+        drop(sender);
+        let join = tokio::task::spawn_blocking(move || writer.join().unwrap());
+        let core = within_wall(join, WALL_LIMIT)
+            .await
+            .expect("the writer must stop once no call is out")
+            .unwrap();
+        drop(calls);
+        core
+    }
+}
+
+/// The outcome on `answer` within `limit` of wall-clock time, or `None`.
+async fn outcome(answer: &mut oneshot::Receiver<Served>, limit: Duration) -> Option<Outcome> {
+    within_wall(answer, limit)
+        .await
+        .map(|served| served.expect("the core answers").outcome)
+}
+
+/// The answer on `answer`, which is due: it must come within [`WALL_LIMIT`].
+async fn served(answer: &mut oneshot::Receiver<Served>, what: &str) -> Served {
+    within_wall(answer, WALL_LIMIT)
+        .await
+        .unwrap_or_else(|| panic!("{what}: no answer"))
+        .expect("the core answers")
+}
+
+/// No answer on `answer` yet, at once: for a block that the core has served (a later item of a
+/// lower queue has its answer), so it waits.
+fn waits(answer: &mut oneshot::Receiver<Served>, what: &str) {
+    if let Ok(served) = answer.try_recv() {
+        panic!("{what}: answered, it does not wait: {:?}", served.outcome);
+    }
+}
+
+/// The outcome on `answer`, which must come soon.
+async fn soon(answer: &mut oneshot::Receiver<Served>, what: &str) -> Outcome {
+    outcome(answer, SOON)
+        .await
+        .unwrap_or_else(|| panic!("{what}: no answer soon: the core still waits"))
+}
+
+/// The outcome on `answer`, which is due: it must come within [`WALL_LIMIT`].
+async fn due(answer: &mut oneshot::Receiver<Served>, what: &str) -> Outcome {
+    outcome(answer, WALL_LIMIT)
+        .await
+        .unwrap_or_else(|| panic!("{what}: no answer"))
+}
+
+/// No answer on `answer` yet.
+async fn pending(answer: &mut oneshot::Receiver<Served>, what: &str) {
+    if let Some(outcome) = outcome(answer, QUIET).await {
+        panic!("{what}: answered too early: {outcome:?}");
+    }
+}
+
+/// Lets the runtime run until `done`, without a Tokio timer: on the frozen clock a sleep never
+/// ends.
+async fn until(what: &str, done: impl Fn() -> bool) {
+    let wall = std::time::Instant::now();
+    while !done() {
+        assert!(wall.elapsed() < WALL_LIMIT, "{what}");
+        tokio::task::yield_now().await;
+    }
+}
+
+fn ignored(outcome: &Outcome) -> bool {
+    matches!(outcome, Outcome::Ignored(_))
+}
+
+fn committed(block: &Block) -> Outcome {
+    Outcome::Committed {
+        block_root: root(block),
+        state_root: block.message.state_root,
+    }
+}
+
+fn verified(block: &Block) -> Outcome {
+    Outcome::PayloadVerified {
+        block_root: root(block),
+    }
+}
+
+/// INVALID with `post.latest_block_hash` as `latestValidHash`: the execution parent of the
+/// payload of the envelope of a block whose post-state is `post`.
+fn invalid_on(post: &State) -> ElVerdict {
+    ElVerdict::Invalid {
+        latest_valid_hash: Some(post.latest_block_hash),
+    }
+}
+
+/// A forkchoiceUpdated sink that keeps the arguments the core sends, and whether it halted.
+#[derive(Clone, Default)]
+struct Sent {
+    args: Arc<Mutex<Vec<ForkchoiceArgs>>>,
+    halted: Arc<AtomicBool>,
+}
+
+impl Sent {
+    /// The head hash of the last arguments sent.
+    fn last_head(&self) -> Option<Hash32> {
+        self.args
+            .lock()
+            .unwrap()
+            .last()
+            .map(|args| args.head_block_hash)
+    }
+
+    fn halted(&self) -> bool {
+        self.halted.load(Ordering::SeqCst)
+    }
+}
+
+impl ForkchoiceSink for Sent {
+    fn send(&self, args: ForkchoiceArgs) {
+        self.args.lock().unwrap().push(args);
+    }
+
+    fn take_outcome(&self) -> Option<FcuOutcome> {
+        None
+    }
+
+    fn halt(&self) {
+        self.halted.store(true, Ordering::SeqCst);
+    }
+}
+
+/// A cl-verify that answers VALID, and INVALID for a set with a signature in `bad`. A call for
+/// the signature `gate` waits until the test opens the gate, and then answers INVALID: the core
+/// is busy meanwhile.
+struct Gate {
+    gate: BLSSignature,
+    bad: Vec<BLSSignature>,
+    entered: AtomicBool,
+    open: Notify,
+}
+
+impl Gate {
+    fn new(gate: BLSSignature, bad: Vec<BLSSignature>) -> Arc<Self> {
+        Arc::new(Self {
+            gate,
+            bad,
+            entered: AtomicBool::new(false),
+            open: Notify::new(),
+        })
+    }
+
+    /// Lets the runtime run until a call waits at the gate.
+    async fn entered(&self) {
+        until("a call waits at the gate", || {
+            self.entered.load(Ordering::SeqCst)
+        })
+        .await;
+    }
+
+    fn open(&self) {
+        self.open.notify_one();
+    }
+}
+
+impl BlsVerifier for Gate {
+    async fn verify_sets(&self, sets: Vec<BlsSet>, _: Instant) -> BlsOutcome {
+        let signed = |signature: &BLSSignature| {
+            sets.iter()
+                .any(|set| set.signature.as_slice() == signature.as_slice())
+        };
+        if signed(&self.gate) {
+            self.entered.store(true, Ordering::SeqCst);
+            self.open.notified().await;
+            return BlsOutcome::Invalid;
+        }
+        if self.bad.iter().any(signed) {
+            BlsOutcome::Invalid
+        } else {
+            BlsOutcome::Valid
+        }
+    }
+}
+
+/// The signature of the block that keeps the core busy at the gate.
+const BUSY: BLSSignature = [0xb5; size_of::<BLSSignature>()];
+
+/// A signature that [`Gate`] answers INVALID.
+const FORGED: BLSSignature = [0xbd; size_of::<BLSSignature>()];
+
+/// A slot 1 block on the anchor whose proposer signature goes to the gate of [`Gate`]: it
+/// passes each check before that one.
+fn busy(f: &Fixture) -> Block {
+    let mut block = payload_block(f, 0xbb, 0xbb).0;
+    block.signature = BUSY;
+    block
+}
+
+/// The `data.index` of an attestation to `head` from a later slot (Gloas): 1 for the FULL node
+/// of its block, else 0.
+fn attestation_index(head: &Head) -> u64 {
+    u64::from(head.payload_status == PayloadStatus::Full)
+}
+
+// ---------------------------------------------------------------------------------------------
+// The core is free at the next slot start.
+
+/// An envelope 3 s into slot 1, and an EL that never answers. Its newPayload call is out, and
+/// the core is free: at the start of slot 2 it takes a block of slot 2 at once. Fork choice has
+/// ticked to slot 2, so the boost of the slot 1 block is gone and the timely slot 2 block has it.
+/// The envelope is answered only when the call's 8 s wait is over, 5 s into slot 2: IGNORE, with
+/// nothing recorded and nothing verified.
+#[tokio::test(start_paused = true)]
+async fn the_core_is_free_at_the_next_slot_start_under_a_stuck_el() {
+    let f = fixture();
+    let (p, post) = payload_block(&f, 0xd1, 1);
+    let (c, _) = empty_child(&f.config, &p, &post, 2, 0xd2);
+    let (slot_1, slot_2) = (slot_start(&f, 1), slot_start(&f, 2));
+    let Fixture { core, config, .. } = f;
+    let verify = FakeVerify::new(Answer::Valid);
+    let core = commit_all(core.with_clock(tokio_clock(slot_1 + 1000)), &[&p], &verify).await;
+    assert_eq!(
+        core.fork_choice().proposer_boost_root(),
+        root(&p),
+        "the slot 1 block is timely"
+    );
+
+    let _frozen = freeze();
+    tokio::time::advance(secs(2)).await;
+    let mut live = Live::start(core, &verify);
+    let mut answer = live.envelope(envelope_of(&p, &post, &config));
+    let call = live.call().await;
+    assert_eq!(call.hash, hash(0xd1));
+
+    tokio::time::advance(secs(3)).await;
+    let mut next = live.block(&c);
+    assert_eq!(soon(&mut next, "the slot 2 block").await, committed(&c));
+    pending(&mut answer, "the envelope").await;
+
+    // The call's 8 s wait ends 5 s into slot 2.
+    tokio::time::advance(secs(5) - ms(1)).await;
+    pending(&mut answer, "the envelope 1 ms before the end of the wait").await;
+    tokio::time::advance(ms(1)).await;
+    let outcome = due(&mut answer, "the envelope").await;
+    assert!(ignored(&outcome), "{outcome:?}");
+    drop(call);
+    let core = live.stop().await;
+    let store = core.fork_choice();
+    assert!(
+        u128::from(store.time_ms()) >= slot_2,
+        "fork choice ticked to slot 2"
+    );
+    assert_ne!(
+        store.proposer_boost_root(),
+        root(&p),
+        "the slot 1 boost is clear"
+    );
+    assert_eq!(store.proposer_boost_root(), root(&c));
+    assert!(!is_payload_verified(store, root(&p)));
+    assert_eq!(core.execution_statuses().status(&hash(0xd1)), None);
+}
+
+/// cl-verify never answers. The signature check of an envelope 4 s into slot 1 has until the
+/// start of slot 2, 2 s, not its 4 s: then the envelope is IGNORE, with no newPayload call, and
+/// the core takes a slot 2 block at once. The import of another slot 2 block 4 s into slot 2 has
+/// the start of slot 3 as its VerifyBls deadline too.
+#[tokio::test(start_paused = true)]
+async fn the_signature_checks_end_at_the_next_slot_start() {
+    let f = fixture();
+    let (p, post) = payload_block(&f, 0xd3, 1);
+    let (c, _) = empty_child(&f.config, &p, &post, 2, 0xd4);
+    let (d, _) = empty_child(&f.config, &p, &post, 2, 0xd5);
+    let slot_1 = slot_start(&f, 1);
+    let Fixture { core, config, .. } = f;
+    let valid = FakeVerify::new(Answer::Valid);
+    let core = commit_all(core.with_clock(tokio_clock(slot_1 + 1000)), &[&p], &valid).await;
+
+    let frozen = freeze();
+    tokio::time::advance(secs(3)).await;
+    let verify = FakeVerify::answers(vec![Answer::Never, Answer::Valid]);
+    let mut live = Live::start(core, &verify);
+    let mut answer = live.envelope(envelope_of(&p, &post, &config));
+    until("the envelope signature goes to cl-verify", || {
+        verify.called().len() == 1
+    })
+    .await;
+    let called = verify.called()[0];
+    assert_eq!(
+        called.deadline - called.at,
+        secs(2),
+        "the envelope signature has until the start of slot 2"
+    );
+    tokio::time::advance(secs(2) - ms(1)).await;
+    pending(&mut answer, "the envelope").await;
+    tokio::time::advance(ms(1)).await;
+    let outcome = soon(&mut answer, "the envelope at the start of slot 2").await;
+    assert!(ignored(&outcome), "{outcome:?}");
+    live.no_call();
+    let mut next = live.block(&c);
+    assert_eq!(soon(&mut next, "the slot 2 block").await, committed(&c));
+    let core = live.stop().await;
+    drop(frozen);
+
+    let frozen = freeze();
+    tokio::time::advance(secs(4)).await;
+    let never = FakeVerify::new(Answer::Never);
+    let live = Live::start(core, &never);
+    let mut late = live.block(&d);
+    until("the proposer signature goes to cl-verify", || {
+        never.called().len() == 1
+    })
+    .await;
+    let called = never.called()[0];
+    assert_eq!(
+        called.deadline - called.at,
+        secs(2),
+        "the block import has until the start of slot 3"
+    );
+    tokio::time::advance(secs(2)).await;
+    let outcome = soon(&mut late, "the second slot 2 block").await;
+    assert!(ignored(&outcome), "{outcome:?}");
+    let core = live.stop().await;
+    drop(frozen);
+    assert!(!core.payload_verified(&root(&p)));
+    assert!(!core.is_committed(&root(&d)));
+}
+
+/// Send-by is the start of the call plus 1.5 s: the client's 8 s wait, less the EL's 6 s and
+/// cl-engine's 0.5 s margin. An envelope whose send-by is before the next slot start is sent. One
+/// whose send-by is at the next slot start is IGNORE at once, with no newPayload call: TIMEOUT
+/// unsent. It is not imported and records nothing. It can come again: sent in slot 2, it imports.
+#[tokio::test(start_paused = true)]
+async fn an_envelope_too_late_to_send_before_the_next_slot_is_ignored_unsent() {
+    let f = fixture();
+    let (p, p_post) = payload_block(&f, 0xd6, 1);
+    let (q, q_post) = payload_block(&f, 0xd7, 2);
+    let slot_1 = slot_start(&f, 1);
+    let Fixture { core, config, .. } = f;
+    let verify = FakeVerify::new(Answer::Valid);
+    let core = commit_all(
+        core.with_clock(tokio_clock(slot_1 + 1000)),
+        &[&p, &q],
+        &verify,
+    )
+    .await;
+
+    // 4.499 s into slot 1: send-by 5.999 s.
+    let _frozen = freeze();
+    tokio::time::advance(ms(3_499)).await;
+    let mut live = Live::start(core, &verify);
+    let mut sent = live.envelope(envelope_of(&p, &p_post, &config));
+    let call = live.call().await;
+    assert_eq!(call.hash, hash(0xd6), "send-by 1 ms before the next slot");
+    call.answer(ElVerdict::Valid);
+    assert_eq!(
+        due(&mut sent, "the envelope sent in time").await,
+        verified(&p)
+    );
+
+    // 4.5 s into slot 1: send-by 6 s, the start of slot 2.
+    tokio::time::advance(ms(1)).await;
+    let mut unsent = live.envelope(envelope_of(&q, &q_post, &config));
+    let outcome = soon(&mut unsent, "the envelope with send-by at the next slot").await;
+    assert!(ignored(&outcome), "{outcome:?}");
+    live.no_call();
+
+    // 0.5 s into slot 2.
+    tokio::time::advance(secs(2)).await;
+    let mut again = live.envelope(envelope_of(&q, &q_post, &config));
+    let call = live.call().await;
+    assert_eq!(call.hash, hash(0xd7));
+    call.answer(ElVerdict::Valid);
+    assert_eq!(
+        due(&mut again, "the envelope in slot 2").await,
+        verified(&q)
+    );
+    let core = live.stop().await;
+    assert!(core.payload_verified(&root(&p)));
+    assert!(core.payload_verified(&root(&q)));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Calls in flight.
+
+/// While the newPayload call of an envelope is out, the same envelope again, and the envelope of
+/// a sibling block with the same payload hash, are IGNORE at once: no second VerifyBls call and
+/// no second newPayload. Once the first imports, the envelope again is IGNORE because the payload
+/// is verified.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_second_envelope_while_its_call_is_out_starts_no_second_call() {
+    let f = fixture();
+    let (p, post) = payload_block(&f, 0xd8, 1);
+    let (sibling, sibling_post) = payload_block(&f, 0xd8, 2);
+    let Fixture { core, config, .. } = f;
+    let verify = FakeVerify::new(Answer::Valid);
+    let core = commit_all(core, &[&p, &sibling], &verify).await;
+    let mut live = Live::start(core, &verify);
+    let envelope = envelope_of(&p, &post, &config);
+    let mut first = live.envelope(envelope.clone());
+    let call = live.call().await;
+    let calls = verify.calls().len();
+    let again = [
+        ("the same envelope", envelope.clone()),
+        (
+            "a sibling with the same payload",
+            envelope_of(&sibling, &sibling_post, &config),
+        ),
+    ];
+    for (what, envelope) in again {
+        let mut answer = live.envelope(envelope);
+        let outcome = soon(&mut answer, what).await;
+        assert!(ignored(&outcome), "{what}: {outcome:?}");
+    }
+    assert_eq!(verify.calls().len(), calls, "no second VerifyBls call");
+    live.no_call();
+    pending(&mut first, "the first envelope").await;
+
+    call.answer(ElVerdict::Valid);
+    assert_eq!(due(&mut first, "the first envelope").await, verified(&p));
+    let mut retry = live.envelope(envelope);
+    let outcome = soon(&mut retry, "the envelope after the import").await;
+    assert!(ignored(&outcome), "{outcome:?}");
+    assert_eq!(verify.calls().len(), calls, "no VerifyBls call");
+    live.no_call();
+    let core = live.stop().await;
+    assert!(core.payload_verified(&root(&p)));
+    assert!(!core.payload_verified(&root(&sibling)));
+    assert_eq!(
+        core.execution_statuses().status(&hash(0xd8)),
+        Some(ExecutionStatus::Valid)
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Late verdicts, fail closed.
+
+/// A late INVALID that comes before the EL contradiction is recorded and rejects its envelope.
+/// Then the EL calls a VALID payload INVALID, through the late answer to the envelope of a
+/// sibling: the latch. The latch stays. The verdicts of the calls still out (VALID, SYNCING,
+/// INVALID and a timeout) are each IGNORE and record nothing. A later envelope or block is
+/// IGNORE, with no VerifyBls call and no newPayload.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn late_verdicts_fail_closed_and_the_latch_stays() {
+    let f = fixture();
+    let (first, first_post) = payload_block(&f, 0xe1, 1);
+    let (second, second_post) = payload_block(&f, 0xe1, 2);
+    let (bad, bad_post) = payload_block(&f, 0xe2, 3);
+    let out: Vec<(Block, State)> = (4..=7).map(|g| payload_block(&f, 0xe0 + g, g)).collect();
+    let (child, _) = full_child(&f, &first, &first_post, 0xe8);
+    let Fixture { core, config, .. } = f;
+    let verify = FakeVerify::new(Answer::Valid);
+    let mut blocks = vec![&first, &second, &bad];
+    blocks.extend(out.iter().map(|(block, _)| block));
+    let core = commit_all(core, &blocks, &verify).await;
+    let mut live = Live::start(core, &verify);
+
+    let mut answer = live.envelope(envelope_of(&first, &first_post, &config));
+    live.call().await.answer(ElVerdict::Valid);
+    assert_eq!(
+        due(&mut answer, "the first envelope").await,
+        verified(&first)
+    );
+
+    let mut bad_answer = live.envelope(envelope_of(&bad, &bad_post, &config));
+    let bad_call = live.call().await;
+    let mut gossip = live.gossip();
+    let outcome = soon(&mut gossip, "a gossip item while the call is out").await;
+    assert!(ignored(&outcome), "{outcome:?}");
+    bad_call.answer(invalid_on(&bad_post));
+    let outcome = due(&mut bad_answer, "the late INVALID").await;
+    assert!(
+        matches!(outcome, Outcome::InvalidEnvelope(_)),
+        "{outcome:?}"
+    );
+
+    let mut answers = Vec::new();
+    let mut calls = Vec::new();
+    for (block, post) in &out {
+        answers.push(live.envelope(envelope_of(block, post, &config)));
+        calls.push(live.call().await);
+    }
+    let mut latch = live.envelope(envelope_of(&second, &second_post, &config));
+    live.call().await.answer(invalid_on(&second_post));
+    let outcome = due(&mut latch, "the answer that sets the latch").await;
+    assert!(ignored(&outcome), "{outcome:?}");
+
+    let verdicts = [
+        ElVerdict::Valid,
+        ElVerdict::Optimistic,
+        invalid_on(&out[2].1),
+        ElVerdict::NotVerified(Reason::Timeout),
+    ];
+    for ((call, mut answer), verdict) in calls.into_iter().zip(answers).zip(verdicts) {
+        call.answer(verdict);
+        let outcome = due(&mut answer, "a verdict after the latch").await;
+        assert!(ignored(&outcome), "{verdict:?}: {outcome:?}");
+    }
+    let calls = verify.calls().len();
+    let (block, post) = &out[0];
+    let mut answer = live.envelope(envelope_of(block, post, &config));
+    let outcome = soon(&mut answer, "an envelope after the latch").await;
+    assert!(ignored(&outcome), "{outcome:?}");
+    let mut answer = live.block(&child);
+    let outcome = soon(&mut answer, "a block after the latch").await;
+    assert!(ignored(&outcome), "{outcome:?}");
+    assert_eq!(verify.calls().len(), calls, "no VerifyBls call");
+    live.no_call();
+
+    let core = live.stop().await;
+    let statuses = core.execution_statuses();
+    assert!(statuses.el_contradiction());
+    assert_eq!(statuses.status(&hash(0xe1)), Some(ExecutionStatus::Valid));
+    assert_eq!(statuses.status(&hash(0xe2)), Some(ExecutionStatus::Invalid));
+    for (block, _) in &out {
+        let hash = block
+            .message
+            .body
+            .signed_execution_payload_bid
+            .message
+            .block_hash;
+        assert_eq!(statuses.status(&hash), None, "{hash}: nothing recorded");
+        assert!(!core.payload_verified(&root(block)), "{hash}");
+    }
+    assert!(!core.payload_verified(&root(&second)));
+    assert!(!core.payload_verified(&root(&bad)));
+    assert!(!core.is_committed(&root(&child)));
+}
+
+/// The turn that applies a late VALID moves the head before it answers the envelope. When the
+/// answer comes, the core has already sent the forkchoiceUpdated of the FULL node of the block:
+/// its head hash is the bid `block_hash`, where the EMPTY node gave the bid `parent_block_hash`.
+/// An attestation to that head now votes FULL (index 1).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_head_follows_a_late_verdict_before_its_envelope_is_answered() {
+    let f = fixture();
+    let (p, post) = payload_block(&f, 0xd9, 1);
+    let Fixture { core, config, .. } = f;
+    let verify = FakeVerify::new(Answer::Valid);
+    let sent = Sent::default();
+    let core = core.with_forkchoice_sink(sent.clone(), [0; CUSTODY_COLUMN_BYTES]);
+    let core = commit_all(core, &[&p], &verify).await;
+    let empty = Head {
+        block_root: root(&p),
+        slot: p.message.slot,
+        state_root: p.message.state_root,
+        payload_status: PayloadStatus::Empty,
+    };
+    assert_eq!(core.head(), empty);
+    assert_eq!(attestation_index(&core.head()), 0);
+    let bid = &p.message.body.signed_execution_payload_bid.message;
+    assert_ne!(bid.parent_block_hash, hash(0xd9));
+    assert_eq!(sent.last_head(), Some(bid.parent_block_hash));
+
+    let mut live = Live::start(core, &verify);
+    let mut answer = live.envelope(envelope_of(&p, &post, &config));
+    let call = live.call().await;
+    let mut gossip = live.gossip();
+    let outcome = soon(&mut gossip, "a gossip item while the call is out").await;
+    assert!(ignored(&outcome), "{outcome:?}");
+    assert_eq!(
+        sent.last_head(),
+        Some(bid.parent_block_hash),
+        "the head stays EMPTY while the call is out"
+    );
+    call.answer(ElVerdict::Valid);
+    assert_eq!(due(&mut answer, "the envelope").await, verified(&p));
+    assert_eq!(
+        sent.last_head(),
+        Some(hash(0xd9)),
+        "the forkchoiceUpdated of the FULL head went out before the answer"
+    );
+    let core = live.stop().await;
+    assert_eq!(
+        core.head(),
+        Head {
+            payload_status: PayloadStatus::Full,
+            ..empty
+        }
+    );
+    assert_eq!(attestation_index(&core.head()), 1);
+}
+
+/// A block whose bid builds on the FULL payload of a parent whose newPayload call is out waits
+/// for that call: it is held as parent payload unknown, neither answered nor refused, while the
+/// core serves other items. After VALID or SYNCING it is tried again, and commits. After INVALID
+/// or a timeout it is IGNORE, never REJECT. A block on a parent payload that is not verified and
+/// has no call out is IGNORE at once, as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_child_on_a_payload_in_flight_waits_for_its_verdict() {
+    let f = fixture();
+    let parents: Vec<(Block, State)> = (1..=4).map(|g| payload_block(&f, 0xf0 + g, g)).collect();
+    let children: Vec<Block> = parents
+        .iter()
+        .zip(0xf5..)
+        .map(|((parent, post), n)| full_child(&f, parent, post, n).0)
+        .collect();
+    let Fixture { core, config, .. } = f;
+    let verify = FakeVerify::new(Answer::Valid);
+    let blocks: Vec<&Block> = parents.iter().map(|(block, _)| block).collect();
+    let core = commit_all(core, &blocks, &verify).await;
+    let mut live = Live::start(core, &verify);
+
+    let mut early = live.block(&children[0]);
+    let outcome = soon(&mut early, "a child with no call out").await;
+    assert!(ignored(&outcome), "{outcome:?}");
+
+    let cases = [
+        (ElVerdict::Valid, true),
+        (ElVerdict::Optimistic, true),
+        (invalid_on(&parents[2].1), false),
+        (ElVerdict::NotVerified(Reason::Timeout), false),
+    ];
+    for (((parent, post), child), (verdict, commits)) in parents.iter().zip(&children).zip(cases) {
+        let mut envelope = live.envelope(envelope_of(parent, post, &config));
+        let call = live.call().await;
+        let mut held = live.block(child);
+        let mut gossip = live.gossip();
+        let outcome = soon(&mut gossip, "a gossip item while the child waits").await;
+        assert!(ignored(&outcome), "{verdict:?}: {outcome:?}");
+        pending(&mut held, "the child").await;
+        call.answer(verdict);
+        let envelope = due(&mut envelope, "the envelope").await;
+        let held = due(&mut held, "the child").await;
+        if commits {
+            assert_eq!(envelope, verified(parent), "{verdict:?}");
+            assert_eq!(held, committed(child), "{verdict:?}");
+        } else {
+            assert!(
+                matches!(envelope, Outcome::Ignored(_) | Outcome::InvalidEnvelope(_)),
+                "{verdict:?}: {envelope:?}"
+            );
+            assert!(ignored(&held), "{verdict:?}: never REJECT: {held:?}");
+        }
+    }
+    let core = live.stop().await;
+    for (i, child) in children.iter().enumerate() {
+        assert_eq!(core.is_committed(&root(child)), i < 2, "child {i}");
+        assert!(!core.is_refused(&root(child)), "child {i}");
+    }
+}
+
+/// A late INVALID is recorded, and its `latestValidHash` reaches back. `p` is verified on
+/// SYNCING and `c` builds on it. While the call of the envelope of `c` is out, `c2`, a sibling of
+/// `c`, imports with its own SYNCING payload. Then the call of `c` answers INVALID with the
+/// execution parent of the payload of `p` as `latestValidHash`. The payloads of `p`, `c` and
+/// `c2` become `Invalid`, those of `p` and `c2` leave fork choice, and the head goes back to the
+/// EMPTY node of `p`. No EL contradiction: they were optimistic.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_invalid_invalidates_the_optimistic_payloads_after_its_latest_valid_hash() {
+    let f = fixture();
+    let (p, p_post) = payload_block(&f, 0x11, 1);
+    let (c, c_post) = full_child(&f, &p, &p_post, 0x12);
+    let (c2, c2_post) = full_child(&f, &p, &p_post, 0x13);
+    let Fixture { core, config, .. } = f;
+    let verify = FakeVerify::new(Answer::Valid);
+    let core = commit_all(core, &[&p], &verify).await;
+    let mut live = Live::start(core, &verify);
+
+    let mut answer = live.envelope(envelope_of(&p, &p_post, &config));
+    live.call().await.answer(ElVerdict::Optimistic);
+    assert_eq!(due(&mut answer, "the envelope of p").await, verified(&p));
+    let mut answer = live.block(&c);
+    assert_eq!(soon(&mut answer, "c").await, committed(&c));
+
+    let mut c_answer = live.envelope(envelope_of(&c, &c_post, &config));
+    let c_call = live.call().await;
+    let mut answer = live.block(&c2);
+    assert_eq!(
+        soon(&mut answer, "c2 while the call of c is out").await,
+        committed(&c2)
+    );
+    let mut answer = live.envelope(envelope_of(&c2, &c2_post, &config));
+    live.call().await.answer(ElVerdict::Optimistic);
+    assert_eq!(due(&mut answer, "the envelope of c2").await, verified(&c2));
+
+    c_call.answer(invalid_on(&p_post));
+    let outcome = due(&mut c_answer, "the envelope of c").await;
+    assert!(
+        matches!(outcome, Outcome::InvalidEnvelope(_)),
+        "{outcome:?}"
+    );
+    let core = live.stop().await;
+    let statuses = core.execution_statuses();
+    for n in [0x11, 0x12, 0x13] {
+        assert_eq!(
+            statuses.status(&hash(n)),
+            Some(ExecutionStatus::Invalid),
+            "{n:#x}"
+        );
+    }
+    assert!(!statuses.el_contradiction());
+    let store = core.fork_choice();
+    assert!(!is_payload_verified(store, root(&p)));
+    assert!(!is_payload_verified(store, root(&c2)));
+    assert_eq!(core.head().block_root, root(&p));
+    assert_eq!(core.head().payload_status, PayloadStatus::Empty);
+}
+
+/// A late SYNCING or ACCEPTED is applied as the optimistic answer of a synchronous call was: the
+/// payload is verified, the table has it `Optimistic`, and a block on its FULL payload commits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_syncing_or_accepted_imports_the_payload_optimistically() {
+    let f = fixture();
+    let parents = [payload_block(&f, 0x21, 1), payload_block(&f, 0x22, 2)];
+    let children: Vec<Block> = parents
+        .iter()
+        .zip([0x23, 0x24])
+        .map(|((parent, post), n)| full_child(&f, parent, post, n).0)
+        .collect();
+    let Fixture { core, config, .. } = f;
+    let verify = FakeVerify::new(Answer::Valid);
+    let core = commit_all(core, &[&parents[0].0, &parents[1].0], &verify).await;
+    let mut live = Live::start(core, &verify);
+    for ((parent, post), status) in parents.iter().zip(["SYNCING", "ACCEPTED"]) {
+        let mut answer = live.envelope(envelope_of(parent, post, &config));
+        let call = live.call().await;
+        let mut gossip = live.gossip();
+        let outcome = soon(&mut gossip, "a gossip item while the call is out").await;
+        assert!(ignored(&outcome), "{status}: {outcome:?}");
+        let json =
+            format!(r#"{{"status":"{status}","latestValidHash":null,"validationError":null}}"#);
+        let verdict = map_json(json.as_bytes(), call.hash);
+        assert_eq!(verdict, ElVerdict::Optimistic, "{status}");
+        call.answer(verdict);
+        assert_eq!(due(&mut answer, status).await, verified(parent), "{status}");
+    }
+    for child in &children {
+        let mut answer = live.block(child);
+        assert_eq!(soon(&mut answer, "a child").await, committed(child));
+    }
+    let core = live.stop().await;
+    for (parent, _) in &parents {
+        let hash = parent
+            .message
+            .body
+            .signed_execution_payload_bid
+            .message
+            .block_hash;
+        assert_eq!(
+            core.execution_statuses().status(&hash),
+            Some(ExecutionStatus::Optimistic)
+        );
+        assert!(core.payload_verified(&root(parent)));
+    }
+}
+
+/// A late verdict for a block that left fork choice inserts nothing. The calls of two slot 1
+/// blocks are out when the finalized checkpoint moves to their sibling `q` (a test seam stands
+/// for a finalizing chain): the tick of a slot 9 block on `q` prunes them. Then the EL answers.
+/// VALID leaves its payload unverified. INVALID is still recorded, and rejects its envelope.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_verdict_for_a_block_that_left_fork_choice_inserts_nothing() {
+    let f = fixture();
+    let (q, q_post) = payload_block(&f, 0x31, 1);
+    let (v, v_post) = payload_block(&f, 0x32, 2);
+    let (i, i_post) = payload_block(&f, 0x33, 3);
+    let (r, _) = empty_child(&f.config, &q, &q_post, 9, 0x34);
+    let clock = SetClock::at(slot_start(&f, 1) + 1000);
+    let slot_9 = slot_start(&f, 9);
+    let Fixture { core, config, .. } = f;
+    let verify = FakeVerify::new(Answer::Valid);
+    let core = commit_all(core.with_clock(clock.clock()), &[&q, &v, &i], &verify).await;
+    let finalized = Checkpoint {
+        epoch: 1,
+        root: root(&q),
+    };
+    let core = core.with_fork_choice(|store| {
+        fork_choice::testing::set_unrealized_justified_checkpoint(store, finalized.clone());
+        fork_choice::testing::set_unrealized_finalized_checkpoint(store, finalized.clone());
+    });
+    let mut live = Live::start(core, &verify);
+    let mut v_answer = live.envelope(envelope_of(&v, &v_post, &config));
+    let v_call = live.call().await;
+    let mut i_answer = live.envelope(envelope_of(&i, &i_post, &config));
+    let i_call = live.call().await;
+
+    clock.set(slot_9);
+    let mut answer = live.block(&r);
+    assert_eq!(soon(&mut answer, "the slot 9 block").await, committed(&r));
+    v_call.answer(ElVerdict::Valid);
+    let outcome = due(&mut v_answer, "VALID for a pruned block").await;
+    assert!(ignored(&outcome), "{outcome:?}");
+    i_call.answer(invalid_on(&i_post));
+    let outcome = due(&mut i_answer, "INVALID for a pruned block").await;
+    assert!(
+        matches!(outcome, Outcome::InvalidEnvelope(_)),
+        "{outcome:?}"
+    );
+
+    let core = live.stop().await;
+    let store = core.fork_choice();
+    assert_eq!(*store.finalized_checkpoint(), finalized);
+    for block in [&v, &i] {
+        assert!(store.block(root(block)).is_none(), "the prune dropped it");
+        assert!(!is_payload_verified(store, root(block)));
+    }
+    let statuses = core.execution_statuses();
+    assert_eq!(statuses.status(&hash(0x33)), Some(ExecutionStatus::Invalid));
+    assert!(!statuses.el_contradiction());
+}
+
+/// A call that is out across a slot start, and a late VALID. Slots are 6 s here, so an envelope
+/// 6 s into a slot would be at the start of the next one. This one comes 1 s into slot 1 and its
+/// signature check takes 3 s, so its call goes out 4 s into slot 1, 0.5 s before the cutoff.
+/// 3.5 s into slot 2, too late for the proposer boost, a block of slot 2 on the EMPTY node of `p`
+/// commits. 5 s into slot 2, 7 s into the 8 s wait of the call, the EL answers VALID: in the turn
+/// that applies it the head moves to the FULL node of `p`, and an attestation to it votes FULL.
+#[tokio::test(start_paused = true)]
+async fn a_call_sent_4_s_into_slot_1_and_valid_5_s_into_slot_2_turns_the_head_full() {
+    let f = fixture();
+    let (p, post) = payload_block(&f, 0xda, 1);
+    let (c, _) = empty_child(&f.config, &p, &post, 2, 0xdb);
+    let slot_1 = slot_start(&f, 1);
+    let Fixture { core, config, .. } = f;
+    let sent = Sent::default();
+    let core = core
+        .with_clock(tokio_clock(slot_1 + 1000))
+        .with_forkchoice_sink(sent.clone(), [0; CUSTODY_COLUMN_BYTES]);
+    let core = commit_all(core, &[&p], &FakeVerify::new(Answer::Valid)).await;
+
+    let _frozen = freeze();
+    let verify = FakeVerify::answers(vec![Answer::ValidAfter(secs(3)), Answer::Valid]);
+    let mut live = Live::start(core, &verify);
+    let mut answer = live.envelope(envelope_of(&p, &post, &config));
+    until("the envelope signature goes to cl-verify", || {
+        verify.called().len() == 1
+    })
+    .await;
+    tokio::time::advance(secs(3)).await;
+    let call = live.call().await;
+
+    tokio::time::advance(ms(5_500)).await;
+    let mut next = live.block(&c);
+    assert_eq!(soon(&mut next, "the slot 2 block").await, committed(&c));
+    pending(&mut answer, "the envelope").await;
+    tokio::time::advance(ms(1_500)).await;
+    call.answer(ElVerdict::Valid);
+    assert_eq!(due(&mut answer, "the envelope").await, verified(&p));
+    assert_eq!(sent.last_head(), Some(hash(0xda)), "the FULL head of p");
+    let core = live.stop().await;
+    assert!(core.is_committed(&root(&c)));
+    assert_eq!(core.head().block_root, root(&p));
+    assert_eq!(core.head().payload_status, PayloadStatus::Full);
+    assert_eq!(attestation_index(&core.head()), 1);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The verdict of a call that finality overtook.
+
+/// Finality moves while a newPayload call is out, and then the call answers INVALID with a
+/// `latestValidHash` below finality. The payloads of `z`, `p` on `z` and `b` on `p` are
+/// optimistic, and the call of `x`, a sibling of `b` on `p`, is out. Then the tick of a slot 9
+/// block moves the finalized checkpoint to `d` on `b` (a test seam stands for a finalizing
+/// chain), whose bid builds on the payload of `b`. The table prunes the three payloads, which are
+/// at or below finality now. The INVALID for the payload of `x`, with the payload of `z` as
+/// `latestValidHash`, says that the payload of `p` is invalid: an EL contradiction. The envelope
+/// is IGNORE, no payload at or below finality becomes `Invalid`, and the sink halts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_invalid_below_a_finality_that_moved_meanwhile_halts_the_core() {
+    let f = fixture();
+    let (z, z_post) = payload_block(&f, 0x61, 1);
+    let (p, p_post) = full_child(&f, &z, &z_post, 0x62);
+    let (b, b_post) = full_child_at(&f.config, &p, &p_post, 3, 0x63);
+    let (x, x_post) = full_child_at(&f.config, &p, &p_post, 3, 0x64);
+    let (d, d_post) = full_child_at(&f.config, &b, &b_post, 4, 0x65);
+    let (r, _) = empty_child(&f.config, &d, &d_post, 9, 0x66);
+    let slots = [1, 2, 3, 4, 9].map(|slot| slot_start(&f, slot));
+    let clock = SetClock::at(slots[0] + 1000);
+    let Fixture { core, config, .. } = f;
+    let verify = FakeVerify::new(Answer::Valid);
+    let sent = Sent::default();
+    let core = core
+        .with_clock(clock.clock())
+        .with_forkchoice_sink(sent.clone(), [0; CUSTODY_COLUMN_BYTES]);
+    let mut live = Live::start(core, &verify);
+    for (start, (block, post)) in slots
+        .iter()
+        .zip([(&z, &z_post), (&p, &p_post), (&b, &b_post)])
+    {
+        clock.set(start + 1000);
+        let mut answer = live.block(block);
+        assert_eq!(due(&mut answer, "a block").await, committed(block));
+        let mut answer = live.envelope(envelope_of(block, post, &config));
+        live.call().await.answer(ElVerdict::Optimistic);
+        assert_eq!(due(&mut answer, "an envelope").await, verified(block));
+    }
+    for (start, block) in [(slots[2], &x), (slots[3], &d)] {
+        clock.set(start + 1000);
+        let mut answer = live.block(block);
+        assert_eq!(due(&mut answer, "a block").await, committed(block));
+    }
+    let core = live.stop().await;
+    let finalized = Checkpoint {
+        epoch: 1,
+        root: root(&d),
+    };
+    let core = core.with_fork_choice(|store| {
+        fork_choice::testing::set_unrealized_justified_checkpoint(store, finalized.clone());
+        fork_choice::testing::set_unrealized_finalized_checkpoint(store, finalized.clone());
+    });
+
+    let mut live = Live::start(core, &verify);
+    let mut answer = live.envelope(envelope_of(&x, &x_post, &config));
+    let call = live.call().await;
+    clock.set(slots[4]);
+    let mut next = live.block(&r);
+    assert_eq!(due(&mut next, "the slot 9 block").await, committed(&r));
+    call.answer(ElVerdict::Invalid {
+        latest_valid_hash: Some(hash(0x61)),
+    });
+    let outcome = due(&mut answer, "the late INVALID").await;
+    assert!(ignored(&outcome), "{outcome:?}");
+
+    let core = live.stop().await;
+    assert_eq!(*core.fork_choice().finalized_checkpoint(), finalized);
+    let statuses = core.execution_statuses();
+    assert!(statuses.el_contradiction());
+    assert!(sent.halted(), "the sink halts");
+    for n in [0x61, 0x62, 0x63] {
+        assert_eq!(statuses.status(&hash(n)), None, "{n:#x}: nothing recorded");
+    }
+}
+
+/// A late VALID for a block that fork choice holds, but that is not on the finalized chain,
+/// inserts nothing. The finalized checkpoint is `q`, a sibling of `v` (a test seam: finality that
+/// moved off `v` and has not pruned it). VALID for the payload of `v` is recorded, its envelope
+/// is IGNORE, and its payload stays unverified, though the store still holds `v`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_valid_for_a_block_off_the_finalized_chain_inserts_nothing() {
+    let f = fixture();
+    let (q, _) = payload_block(&f, 0x35, 1);
+    let (v, v_post) = payload_block(&f, 0x36, 2);
+    let Fixture { core, config, .. } = f;
+    let verify = FakeVerify::new(Answer::Valid);
+    let core = commit_all(core, &[&q, &v], &verify).await;
+    let finalized = Checkpoint {
+        epoch: 1,
+        root: root(&q),
+    };
+    let core = core.with_fork_choice(|store| {
+        fork_choice::testing::set_finalized_checkpoint(store, finalized.clone());
+    });
+    let mut live = Live::start(core, &verify);
+    let mut answer = live.envelope(envelope_of(&v, &v_post, &config));
+    live.call().await.answer(ElVerdict::Valid);
+    let outcome = due(&mut answer, "VALID off the finalized chain").await;
+    assert!(ignored(&outcome), "{outcome:?}");
+
+    let core = live.stop().await;
+    let store = core.fork_choice();
+    assert!(store.block(root(&v)).is_some(), "the store holds the block");
+    assert!(!is_payload_verified(store, root(&v)));
+    assert_eq!(
+        core.execution_statuses().status(&hash(0x36)),
+        Some(ExecutionStatus::Valid)
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// The bounds of the calls out and of the blocks that wait for them.
+
+/// A block waits for the call of its parent's payload only once its proposer signature passed.
+/// [`MAX_HELD_BLOCKS`] blocks that name the parent `p`, whose call is out, and its payload have a
+/// forged signature: each is INVALID at once, and none takes a place. So the honest child `c`
+/// waits, and commits after VALID.
+#[tokio::test(start_paused = true)]
+async fn blocks_with_a_forged_signature_take_no_place_of_the_blocks_that_wait() {
+    let f = fixture();
+    let (p, post) = payload_block(&f, 0xa1, 1);
+    let (c, _) = full_child(&f, &p, &post, 0xa2);
+    let Fixture { core, config, .. } = f;
+    let core = commit_all(core, &[&p], &FakeVerify::new(Answer::Valid)).await;
+    let _frozen = freeze();
+    let mut live = Live::start(core, &Gate::new(BUSY, vec![FORGED]));
+    let mut answer = live.envelope(envelope_of(&p, &post, &config));
+    let call = live.call().await;
+
+    let mut forged = Vec::new();
+    for i in 0..MAX_HELD_BLOCKS {
+        let mut block = c.clone();
+        block.message.body.graffiti = Bytes32::repeat_byte(u8::try_from(i).unwrap() + 1);
+        block.signature = FORGED;
+        forged.push(live.block(&block));
+        let mut gossip = live.gossip();
+        soon(&mut gossip, "a gossip item after a forged block").await;
+    }
+    let mut honest = live.block(&c);
+    let mut gossip = live.gossip();
+    soon(&mut gossip, "a gossip item after the honest block").await;
+    waits(&mut honest, "the honest block");
+    for mut answer in forged {
+        let outcome = soon(&mut answer, "a forged block").await;
+        assert!(matches!(outcome, Outcome::Invalid(_)), "{outcome:?}");
+    }
+
+    call.answer(ElVerdict::Valid);
+    assert_eq!(due(&mut answer, "the envelope").await, verified(&p));
+    assert_eq!(due(&mut honest, "the honest block").await, committed(&c));
+    live.stop().await;
+}
+
+/// A block that waits takes one place: the same block again is IGNORE at once. At most
+/// [`MAX_HELD_BLOCKS`] blocks wait: one more is IGNORE at once, never REJECT. After VALID, each
+/// block that waited commits.
+#[tokio::test(start_paused = true)]
+async fn a_block_waits_once_and_at_most_the_cap_of_blocks_wait() {
+    let f = fixture();
+    let (p, post) = payload_block(&f, 0xa3, 1);
+    let cap = u8::try_from(MAX_HELD_BLOCKS).unwrap();
+    let children: Vec<Block> = (0..=cap)
+        .map(|i| full_child(&f, &p, &post, 0xc0 + i).0)
+        .collect();
+    let Fixture { core, config, .. } = f;
+    let verify = FakeVerify::new(Answer::Valid);
+    let core = commit_all(core, &[&p], &verify).await;
+    let _frozen = freeze();
+    let mut live = Live::start(core, &verify);
+    let mut answer = live.envelope(envelope_of(&p, &post, &config));
+    let call = live.call().await;
+
+    let (over, held) = children.split_last().unwrap();
+    let mut answers = vec![live.block(&held[0])];
+    let mut again = live.block(&held[0]);
+    let outcome = soon(&mut again, "the block that waits, again").await;
+    assert!(ignored(&outcome), "{outcome:?}");
+    for block in &held[1..] {
+        answers.push(live.block(block));
+        let mut gossip = live.gossip();
+        soon(&mut gossip, "a gossip item after a block").await;
+    }
+    for answer in &mut answers {
+        waits(answer, "a block within the cap");
+    }
+    let mut past = live.block(over);
+    let outcome = soon(&mut past, "the block past the cap").await;
+    assert!(ignored(&outcome), "{outcome:?}");
+
+    call.answer(ElVerdict::Valid);
+    assert_eq!(due(&mut answer, "the envelope").await, verified(&p));
+    for (mut answer, block) in answers.into_iter().zip(held) {
+        assert_eq!(due(&mut answer, "a held block").await, committed(block));
+    }
+    let core = live.stop().await;
+    assert!(!core.is_committed(&root(over)));
+    assert!(!core.is_refused(&root(over)));
+}
+
+/// A block that waits loses its place once its caller stops waiting: the same block from another
+/// caller waits in its place, and commits after VALID.
+#[tokio::test(start_paused = true)]
+async fn a_block_whose_caller_left_waits_again_for_another_caller() {
+    let f = fixture();
+    let (p, post) = payload_block(&f, 0xa4, 1);
+    let (c, _) = full_child(&f, &p, &post, 0xa5);
+    let Fixture { core, config, .. } = f;
+    let verify = FakeVerify::new(Answer::Valid);
+    let core = commit_all(core, &[&p], &verify).await;
+    let _frozen = freeze();
+    let mut live = Live::start(core, &verify);
+    let mut answer = live.envelope(envelope_of(&p, &post, &config));
+    let call = live.call().await;
+    let mut gone = live.block(&c);
+    let mut gossip = live.gossip();
+    soon(&mut gossip, "a gossip item after the block").await;
+    waits(&mut gone, "the block");
+    drop(gone);
+    let mut again = live.block(&c);
+    let mut gossip = live.gossip();
+    soon(&mut gossip, "a gossip item after the block again").await;
+    waits(&mut again, "the block from another caller");
+    call.answer(ElVerdict::Valid);
+    assert_eq!(due(&mut answer, "the envelope").await, verified(&p));
+    assert_eq!(due(&mut again, "the block").await, committed(&c));
+    live.stop().await;
+}
+
+/// A block far after its parent waits for the call of the parent's payload too, once its proposer
+/// signature passed, and costs no walk over the empty slots meanwhile. After VALID it walks and
+/// commits.
+#[tokio::test(start_paused = true)]
+async fn a_block_far_after_its_parent_waits_without_a_walk() {
+    let f = fixture();
+    let (p, post) = payload_block(&f, 0xa6, 1);
+    let far = p.message.slot + PRE_STATE_EPOCHS * Minimal::slots_per_epoch() + 1;
+    let (c, _) = full_child_at(&f.config, &p, &post, far, 0xa7);
+    let Fixture { core, config, .. } = f;
+    let verify = FakeVerify::new(Answer::Valid);
+    let core = commit_all(core, &[&p], &verify).await;
+    let walks = Arc::new(AtomicUsize::new(0));
+    let hook = Arc::clone(&walks);
+    let core = core.with_walk_hook(move |_| {
+        hook.fetch_add(1, Ordering::SeqCst);
+    });
+    let _frozen = freeze();
+    let mut live = Live::start(core, &verify);
+    let mut answer = live.envelope(envelope_of(&p, &post, &config));
+    let call = live.call().await;
+    let mut held = live.block(&c);
+    let mut gossip = live.gossip();
+    soon(&mut gossip, "a gossip item after the block").await;
+    waits(&mut held, "the block");
+    assert_eq!(walks.load(Ordering::SeqCst), 0, "no walk while it waits");
+    call.answer(ElVerdict::Valid);
+    assert_eq!(due(&mut answer, "the envelope").await, verified(&p));
+    assert_eq!(due(&mut held, "the block").await, committed(&c));
+    assert!(walks.load(Ordering::SeqCst) > 0);
+    live.stop().await;
+}
+
+/// At most [`MAX_NEW_PAYLOAD_CALLS`] newPayload calls are out at once. Past them an envelope is
+/// IGNORE at once, with no VerifyBls call and no newPayload. Once a call lands, the envelope can
+/// come again, and its call starts.
+#[tokio::test(start_paused = true)]
+async fn past_the_cap_on_calls_out_an_envelope_starts_no_call() {
+    let f = fixture();
+    let cap = u8::try_from(MAX_NEW_PAYLOAD_CALLS).unwrap();
+    let blocks: Vec<(Block, State)> = (0..=cap)
+        .map(|i| payload_block(&f, 0x40 + i, i + 1))
+        .collect();
+    let Fixture { core, config, .. } = f;
+    let verify = FakeVerify::new(Answer::Valid);
+    let refs: Vec<&Block> = blocks.iter().map(|(block, _)| block).collect();
+    let core = commit_all(core, &refs, &verify).await;
+    let _frozen = freeze();
+    let mut live = Live::start(core, &verify);
+    let ((over, over_post), out) = blocks.split_last().unwrap();
+    let mut answers = Vec::new();
+    let mut calls = Vec::new();
+    for (block, post) in out {
+        answers.push(live.envelope(envelope_of(block, post, &config)));
+        calls.push(live.call().await);
+    }
+
+    let checks = verify.calls().len();
+    let envelope = envelope_of(over, over_post, &config);
+    let mut past = live.envelope(envelope.clone());
+    let outcome = soon(&mut past, "the envelope past the cap").await;
+    assert!(ignored(&outcome), "{outcome:?}");
+    assert_eq!(verify.calls().len(), checks, "no VerifyBls call");
+    live.no_call();
+
+    calls.remove(0).answer(ElVerdict::Valid);
+    let mut first = answers.remove(0);
+    assert_eq!(
+        due(&mut first, "the first envelope").await,
+        verified(&out[0].0)
+    );
+    let mut again = live.envelope(envelope);
+    live.call().await.answer(ElVerdict::Valid);
+    assert_eq!(due(&mut again, "the envelope again").await, verified(over));
+
+    for (call, mut answer) in calls.into_iter().zip(answers) {
+        call.answer(ElVerdict::NotVerified(Reason::Timeout));
+        let outcome = due(&mut answer, "an envelope with no verdict").await;
+        assert!(ignored(&outcome), "{outcome:?}");
+    }
+    live.stop().await;
+}
+
+/// Send-by follows the engine wait of the core: that wait less the EL's 6 s and cl-engine's
+/// 0.5 s margin. With a 10 s wait it is 3.5 s, so an envelope 3 s into slot 1, 3 s before slot 2,
+/// is IGNORE unsent; the default wait of 8 s would send it. With a 7 s wait it is 0.5 s, so an
+/// envelope 5 s into slot 1 is sent; the default wait would not send it.
+#[tokio::test(start_paused = true)]
+async fn the_send_by_follows_the_engine_wait() {
+    let f = fixture();
+    let (p, post) = payload_block(&f, 0x71, 1);
+    let slot_1 = slot_start(&f, 1);
+    let Fixture { core, config, .. } = f;
+    let verify = FakeVerify::new(Answer::Valid);
+    let core = commit_all(core.with_clock(tokio_clock(slot_1 + 1000)), &[&p], &verify).await;
+    let _frozen = freeze();
+
+    tokio::time::advance(secs(2)).await;
+    let mut live = Live::start(core.with_engine_timeout(secs(10)), &verify);
+    let mut unsent = live.envelope(envelope_of(&p, &post, &config));
+    let outcome = soon(&mut unsent, "the envelope with send-by 3.5 s").await;
+    assert!(ignored(&outcome), "{outcome:?}");
+    live.no_call();
+    let core = live.stop().await;
+
+    tokio::time::advance(secs(2)).await;
+    let mut live = Live::start(core.with_engine_timeout(secs(7)), &verify);
+    let mut sent = live.envelope(envelope_of(&p, &post, &config));
+    live.call().await.answer(ElVerdict::Valid);
+    assert_eq!(
+        due(&mut sent, "the envelope with send-by 0.5 s").await,
+        verified(&p)
+    );
+    live.stop().await;
+}
+
+/// An envelope that cannot be sent in time records nothing: its payload has no status, so the
+/// table does not hold it as optimistic, and it is not verified.
+#[tokio::test(start_paused = true)]
+async fn an_unsent_envelope_records_nothing() {
+    let f = fixture();
+    let (p, post) = payload_block(&f, 0x72, 1);
+    let slot_1 = slot_start(&f, 1);
+    let Fixture { core, config, .. } = f;
+    let verify = FakeVerify::new(Answer::Valid);
+    let core = commit_all(core.with_clock(tokio_clock(slot_1 + 1000)), &[&p], &verify).await;
+    let _frozen = freeze();
+    // 4.5 s into slot 1: send-by is the start of slot 2.
+    tokio::time::advance(ms(3_500)).await;
+    let mut live = Live::start(core, &verify);
+    let mut unsent = live.envelope(envelope_of(&p, &post, &config));
+    let outcome = soon(&mut unsent, "the unsent envelope").await;
+    assert!(ignored(&outcome), "{outcome:?}");
+    live.no_call();
+    let core = live.stop().await;
+    assert_eq!(core.execution_statuses().status(&hash(0x72)), None);
+    assert!(!is_payload_verified(core.fork_choice(), root(&p)));
+}
+
+// ---------------------------------------------------------------------------------------------
+// The order of a verdict, the blocks that waited for it and the queues.
+
+/// The verdict of a call is served before the queues. The core is busy with a block whose
+/// signature check waits at the gate. Meanwhile the call of `p` lands, and a block, an envelope
+/// and a gossip item are queued. Then the core applies the verdict in an earlier turn than it
+/// serves each of the three.
+#[tokio::test(start_paused = true)]
+async fn a_landed_verdict_comes_before_the_queues() {
+    let f = fixture();
+    let (p, post) = payload_block(&f, 0x73, 1);
+    let (q, q_post) = payload_block(&f, 0x74, 2);
+    let busy = busy(&f);
+    let Fixture { core, config, .. } = f;
+    let core = commit_all(core, &[&p], &FakeVerify::new(Answer::Valid)).await;
+    let _frozen = freeze();
+    let gate = Gate::new(BUSY, vec![]);
+    let mut live = Live::start(core, &gate);
+    let mut answer = live.envelope(envelope_of(&p, &post, &config));
+    let call = live.call().await;
+    let _busy = live.block(&busy);
+    gate.entered().await;
+    call.answer(ElVerdict::Valid);
+    live.answered(1).await;
+    let mut queued = [
+        ("a block", live.block(&p)),
+        (
+            "an envelope",
+            live.envelope(envelope_of(&q, &q_post, &config)),
+        ),
+        ("a gossip item", live.gossip()),
+    ];
+    gate.open();
+
+    let verdict = served(&mut answer, "the envelope").await;
+    assert_eq!(verdict.outcome, verified(&p));
+    for (what, answer) in &mut queued {
+        let item = served(answer, what).await;
+        assert!(
+            verdict.turn < item.turn,
+            "the verdict in turn {} comes before {what} in turn {}",
+            verdict.turn,
+            item.turn
+        );
+    }
+    live.stop().await;
+}
+
+/// A verdict that landed comes before the blocks that waited for an earlier one are tried again.
+/// `c` waits for the call of `p`. The core is busy with a block whose signature check waits at
+/// the gate, while the calls of `p` and then `q` land. The core applies the verdict of `p`, then
+/// that of `q`, and only then tries `c` again.
+#[tokio::test(start_paused = true)]
+async fn a_landed_verdict_comes_before_the_blocks_that_waited_for_an_earlier_one() {
+    let f = fixture();
+    let (p, p_post) = payload_block(&f, 0x75, 1);
+    let (q, q_post) = payload_block(&f, 0x76, 2);
+    let (c, _) = full_child(&f, &p, &p_post, 0x77);
+    let busy = busy(&f);
+    let Fixture { core, config, .. } = f;
+    let core = commit_all(core, &[&p, &q], &FakeVerify::new(Answer::Valid)).await;
+    let _frozen = freeze();
+    let gate = Gate::new(BUSY, vec![]);
+    let mut live = Live::start(core, &gate);
+    let mut p_answer = live.envelope(envelope_of(&p, &p_post, &config));
+    let p_call = live.call().await;
+    let mut q_answer = live.envelope(envelope_of(&q, &q_post, &config));
+    let q_call = live.call().await;
+    let mut held = live.block(&c);
+    let _busy = live.block(&busy);
+    gate.entered().await;
+    waits(&mut held, "the child");
+    p_call.answer(ElVerdict::Valid);
+    live.answered(1).await;
+    q_call.answer(ElVerdict::Valid);
+    live.answered(2).await;
+    gate.open();
+
+    let p_served = served(&mut p_answer, "the envelope of p").await;
+    let q_served = served(&mut q_answer, "the envelope of q").await;
+    let c_served = served(&mut held, "the child").await;
+    assert_eq!(p_served.outcome, verified(&p));
+    assert_eq!(q_served.outcome, verified(&q));
+    assert_eq!(c_served.outcome, committed(&c));
+    assert!(p_served.turn < q_served.turn);
+    assert!(
+        q_served.turn < c_served.turn,
+        "the verdict of q in turn {} comes before the child in turn {}",
+        q_served.turn,
+        c_served.turn
+    );
+    live.stop().await;
+}
+
+/// The core returns only once no newPayload call is out: with each sender gone, it still applies
+/// the verdict of the call, and answers its envelope.
+#[tokio::test(start_paused = true)]
+async fn the_core_applies_the_verdict_of_a_call_out_after_its_senders_are_gone() {
+    let f = fixture();
+    let (p, post) = payload_block(&f, 0x78, 1);
+    let Fixture { core, config, .. } = f;
+    let verify = FakeVerify::new(Answer::Valid);
+    let core = commit_all(core, &[&p], &verify).await;
+    let _frozen = freeze();
+    let mut live = Live::start(core, &verify);
+    let mut answer = live.envelope(envelope_of(&p, &post, &config));
+    let call = live.call().await;
+    let Live { sender, writer, .. } = live;
+    drop(sender);
+    pending(&mut answer, "the envelope").await;
+    assert!(!writer.is_finished(), "the core waits for the call out");
+    call.answer(ElVerdict::Valid);
+    assert_eq!(due(&mut answer, "the envelope").await, verified(&p));
+    let core = within_wall(
+        tokio::task::spawn_blocking(move || writer.join().unwrap()),
+        WALL_LIMIT,
+    )
+    .await
+    .expect("the core stops once no call is out")
+    .unwrap();
+    assert!(core.payload_verified(&root(&p)));
+    assert_eq!(
+        core.execution_statuses().status(&hash(0x78)),
+        Some(ExecutionStatus::Valid)
+    );
+}

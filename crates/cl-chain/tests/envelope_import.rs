@@ -21,8 +21,8 @@ use consensus_types::gloas::{ExecutionPayloadBid, ExecutionPayloadEnvelope};
 use consensus_types::primitives::Root;
 use consensus_types::Minimal;
 use el::{
-    commit_all, envelope, full_child, hash, invalid_on, payload_block, ready, root, step, Block,
-    Data, El, Item, State,
+    commit_all, envelope, freeze, full_child, hash, invalid_on, payload_block, ready, root, step,
+    within_wall, Block, Data, El, Item, State, WALL_LIMIT,
 };
 use ethswarm_proto::verify::KeyNamespace;
 use fork_choice::DataAvailability;
@@ -534,10 +534,6 @@ async fn an_unsent_timeout_is_refused_for_a_payload_the_table_has_valid() {
 /// wait for one call.
 const DEFAULT_WAIT: Duration = Duration::from_secs(8);
 
-/// The most wall-clock time the core has for an answer that is due on the frozen clock: the
-/// clock cannot move then, so no Tokio timer bounds the wait.
-const WALL_LIMIT: Duration = Duration::from_secs(10);
-
 /// How a slow newPayload call goes, on the Tokio clock, from its start.
 #[derive(Clone, Copy, Debug)]
 enum Slow {
@@ -576,44 +572,16 @@ impl NewPayload<Minimal> for SlowEngine {
     }
 }
 
-/// Holds the paused clock still until dropped: Tokio does not auto-advance paused time while a
-/// blocking task runs (`tokio::time::pause`, "Preventing auto-advance"), so only
-/// `tokio::time::advance` moves it.
-struct Frozen {
-    _release: std::sync::mpsc::Sender<()>,
-}
-
-fn freeze() -> Frozen {
-    let (release, released) = std::sync::mpsc::channel::<()>();
-    tokio::task::spawn_blocking(move || {
-        // Returns once the sender is dropped.
-        let _ = released.recv();
-    });
-    Frozen { _release: release }
-}
-
-/// The output of `fut`, or `None` if it has none within `limit` of wall-clock time.
-async fn within_wall<T>(fut: impl std::future::Future<Output = T>, limit: Duration) -> Option<T> {
-    let (done, over) = tokio::sync::oneshot::channel::<()>();
-    std::thread::spawn(move || {
-        std::thread::sleep(limit);
-        let _ = done.send(());
-    });
-    tokio::select! {
-        biased;
-        out = fut => Some(out),
-        _ = over => None,
-    }
-}
-
 /// A core that keeps the default engine wait, and a newPayload call that never answers,
-/// answers VALID 1 ms after that wait, or takes 5 s to connect and 5 s more to answer VALID
-/// (each wait under 8 s, both over it). On the frozen paused clock, the envelope has no answer
-/// 1 ms before 8 s, and at 8 s it is IGNORE and records nothing. The writer is free then: the
-/// item queued behind the envelope is served at 8 s too. A writer that waits longer (12 s) has
-/// no answer at 8 s and fails this test, and so does one that waits 6 s.
+/// answers VALID 1 ms after that wait, takes 5 s to connect and 5 s more to answer VALID (each
+/// wait under 8 s, both over it), or answers VALID 1 ms before that wait. On the frozen paused
+/// clock the call runs off the writer thread: the item queued behind the envelope is served at
+/// once, while the call is out. The call keeps its whole wait. Its envelope has no answer 1 ms
+/// before 8 s, and at 8 s it is IGNORE and records nothing. A VALID 1 ms before 8 s imports. A
+/// core that waits for the call on its own thread serves nothing while it is out, and fails this
+/// test. So does a call cut off before 8 s.
 #[tokio::test(start_paused = true)]
-async fn a_slow_new_payload_frees_the_writer_at_the_default_engine_wait() {
+async fn a_slow_new_payload_runs_off_the_writer_for_the_default_engine_wait() {
     let f = fixture();
     let (p, post) = payload_block(&f, 0x66, 1);
     let Fixture { core, config, .. } = f;
@@ -624,15 +592,20 @@ async fn a_slow_new_payload_frees_the_writer_at_the_default_engine_wait() {
     let roots = [root(&p)];
     let before = observe(&core, &roots);
     let ms = Duration::from_millis;
+    // The last one imports: the payload is then verified, and its envelope again is IGNORE.
     let slow = [
-        Slow::Stall,
-        Slow::ValidAfter(DEFAULT_WAIT + ms(1)),
-        Slow::ConnectThenValid {
-            connect: ms(5000),
-            answer: ms(5000),
-        },
+        (Slow::Stall, false),
+        (Slow::ValidAfter(DEFAULT_WAIT + ms(1)), false),
+        (
+            Slow::ConnectThenValid {
+                connect: ms(5000),
+                answer: ms(5000),
+            },
+            false,
+        ),
+        (Slow::ValidAfter(DEFAULT_WAIT - ms(1)), true),
     ];
-    for slow in slow {
+    for (slow, imports) in slow {
         let (started_tx, mut started) = mpsc::unbounded_channel();
         let engine = SlowEngine {
             slow,
@@ -652,33 +625,42 @@ async fn a_slow_new_payload_frees_the_writer_at_the_default_engine_wait() {
                 reply.try_recv()
             );
         };
+        within_wall(&mut next, WALL_LIMIT)
+            .await
+            .unwrap_or_else(|| panic!("{slow:?}: the writer serves nothing while the call is out"))
+            .expect("the core answers");
+        assert_eq!(start.elapsed(), Duration::ZERO, "{slow:?}: served at once");
 
         tokio::time::advance(DEFAULT_WAIT - ms(1)).await;
-        assert!(
-            within_wall(&mut reply, ms(50)).await.is_none(),
-            "{slow:?}: an answer before the engine wait is over"
-        );
-        tokio::time::advance(ms(1)).await;
-        let served = within_wall(&mut reply, WALL_LIMIT)
-            .await
-            .unwrap_or_else(|| panic!("{slow:?}: no answer at 8 s: the writer waits longer"))
-            .expect("the core answers");
-        assert!(
-            matches!(served.outcome, Outcome::Ignored(_)),
-            "{slow:?}: {:?}",
-            served.outcome
-        );
-        assert_eq!(start.elapsed(), DEFAULT_WAIT, "{slow:?}");
-        let then = within_wall(&mut next, WALL_LIMIT)
-            .await
-            .unwrap_or_else(|| panic!("{slow:?}: the writer does not serve the next item"))
-            .expect("the core answers");
-        assert_eq!(then.turn, served.turn + 1, "{slow:?}");
-        assert_eq!(
-            start.elapsed(),
-            DEFAULT_WAIT,
-            "{slow:?}: the next item is served at the same time"
-        );
+        let late = within_wall(&mut reply, if imports { WALL_LIMIT } else { ms(50) }).await;
+        if imports {
+            let served = late
+                .unwrap_or_else(|| panic!("{slow:?}: the VALID before 8 s does not apply"))
+                .expect("the core answers");
+            assert_eq!(
+                served.outcome,
+                Outcome::PayloadVerified {
+                    block_root: root(&p)
+                },
+                "{slow:?}"
+            );
+        } else {
+            assert!(
+                late.is_none(),
+                "{slow:?}: an answer before the engine wait is over"
+            );
+            tokio::time::advance(ms(1)).await;
+            let served = within_wall(&mut reply, WALL_LIMIT)
+                .await
+                .unwrap_or_else(|| panic!("{slow:?}: no answer at 8 s: the call waits longer"))
+                .expect("the core answers");
+            assert!(
+                matches!(served.outcome, Outcome::Ignored(_)),
+                "{slow:?}: {:?}",
+                served.outcome
+            );
+            assert_eq!(start.elapsed(), DEFAULT_WAIT, "{slow:?}");
+        }
 
         drop(sender);
         core = tokio::task::spawn_blocking(move || writer.join().unwrap())
@@ -686,9 +668,18 @@ async fn a_slow_new_payload_frees_the_writer_at_the_default_engine_wait() {
             .unwrap();
         drop(frozen);
         let statuses = core.execution_statuses();
-        assert_eq!(statuses.status(&hash(0x66)), None, "{slow:?}");
         assert!(!statuses.el_contradiction(), "{slow:?}");
-        assert_eq!(observe(&core, &roots), before, "{slow:?}");
+        if imports {
+            assert_eq!(
+                statuses.status(&hash(0x66)),
+                Some(ExecutionStatus::Valid),
+                "{slow:?}"
+            );
+            assert!(core.payload_verified(&root(&p)), "{slow:?}");
+        } else {
+            assert_eq!(statuses.status(&hash(0x66)), None, "{slow:?}");
+            assert_eq!(observe(&core, &roots), before, "{slow:?}");
+        }
     }
 }
 

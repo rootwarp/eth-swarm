@@ -724,15 +724,38 @@ pub const NEW_PAYLOAD_V5_TIMEOUT: Duration = Duration::from_secs(6);
 /// ([`NEW_PAYLOAD_V5_TIMEOUT`]) and a margin for the trip back fit inside it. Otherwise it
 /// answers `TIMEOUT` unsent. So a call sent in time has 0.5 s to spare for the trip back, an
 /// `INVALID` included. The margin is a budget for transport and scheduling, not a bound on
-/// them. 6 s for the EL and 0.5 s of margin leave 1.5 s of queue wait. The chain core waits as
-/// long ([`DEFAULT_ENGINE_TIMEOUT`](crate::core::DEFAULT_ENGINE_TIMEOUT)). With a stuck EL, an
-/// envelope that comes 6 s into its slot holds the core until 14 s for this wait alone. With
-/// the signature check before it, until about 18 s (see that constant).
+/// them. 6 s for the EL and 0.5 s of margin leave 1.5 s of queue wait
+/// ([`NEW_PAYLOAD_SEND_BY`]). The chain core waits as long
+/// ([`DEFAULT_ENGINE_TIMEOUT`](crate::core::DEFAULT_ENGINE_TIMEOUT)), but not on its own
+/// thread: the call runs off the core, which is free at the next slot start, and the call can
+/// end after it.
 pub const NEW_PAYLOAD_CALL_TIMEOUT: Duration = Duration::from_secs(8);
 
-// The client gives up only after cl-engine's wait for the EL is over. tests/engine_verdict.rs
-// pins cl-engine's margin inside it too.
-const _: () = assert!(NEW_PAYLOAD_V5_TIMEOUT.as_millis() < NEW_PAYLOAD_CALL_TIMEOUT.as_millis());
+/// cl-engine's margin for the trip back of a newPayload answer (`RESPONSE_MARGIN` of its
+/// server; tests/engine_verdict.rs pins the two equal). cl-engine sends a queued call only while
+/// the EL's wait ([`NEW_PAYLOAD_V5_TIMEOUT`]) and this margin fit inside the call's time left.
+pub const NEW_PAYLOAD_RESPONSE_MARGIN: Duration = Duration::from_millis(500);
+
+/// How long after its start a newPayload call of this client can still reach the EL: 1.5 s, the
+/// [`new_payload_send_by`] of its wait ([`NEW_PAYLOAD_CALL_TIMEOUT`]). Later, cl-engine answers
+/// `TIMEOUT` unsent.
+pub const NEW_PAYLOAD_SEND_BY: Duration = new_payload_send_by(NEW_PAYLOAD_CALL_TIMEOUT);
+
+/// How long after its start a newPayload call with the wait `wait` can still reach the EL: `wait`
+/// less the EL's ([`NEW_PAYLOAD_V5_TIMEOUT`]) and cl-engine's margin
+/// ([`NEW_PAYLOAD_RESPONSE_MARGIN`]), or zero. The chain core starts a call only if the send-by of
+/// its engine wait is before the next slot start.
+#[must_use]
+pub const fn new_payload_send_by(wait: Duration) -> Duration {
+    wait.saturating_sub(NEW_PAYLOAD_V5_TIMEOUT)
+        .saturating_sub(NEW_PAYLOAD_RESPONSE_MARGIN)
+}
+
+// The client gives up only after cl-engine's wait for the EL is over, and its margin.
+const _: () = assert!(
+    NEW_PAYLOAD_V5_TIMEOUT.as_millis() + NEW_PAYLOAD_RESPONSE_MARGIN.as_millis()
+        < NEW_PAYLOAD_CALL_TIMEOUT.as_millis()
+);
 
 /// The largest JSON params body cl-chain builds or sends: engine.proto caps JSON `data` at
 /// 32 MiB (33554432 bytes).
@@ -854,10 +877,11 @@ impl NewPayloadMetrics {
 ///   the EL's wait and a 0.5 s margin fit inside it. Otherwise it answers `TIMEOUT` unsent. No
 ///   answer by the deadline is [`Reason::Timeout`]. The chain core bounds the whole call with
 ///   one wait of its own: [`DEFAULT_ENGINE_TIMEOUT`](crate::core::DEFAULT_ENGINE_TIMEOUT) by
-///   default, the same 8 s.
+///   default, the same 8 s. The call runs off the core's thread, and its verdict comes back to
+///   the core later.
 /// - **No halt.** newPayload has no gate. A call queued in cl-engine before the
 ///   [`FcuSender`] halts still reaches the EL. That call is wasted, not a state change: the
-///   chain core refuses every verdict once it has halted that sender.
+///   chain core refuses every verdict once it has halted that sender, also a late one.
 /// - **Fail closed.** Only a status, read by [`verdict::map_proto`] for the envelope's
 ///   `block_hash`, gives a verdict. An `EngineError` (also beside a status), a failed call, an
 ///   answer for another `seq`, no status, a `VALID` whose `latestValidHash` is not the
@@ -877,7 +901,15 @@ pub struct NewPayloadClient {
     shared: Mutex<Shared>,
     /// Held by the one call that is opening the connection, and only while it does.
     opening: tokio::sync::Mutex<()>,
+    /// [`Self::with_checked_hook`]: none in a build without the `test-hooks` feature.
+    #[cfg(feature = "test-hooks")]
+    checked: Option<CheckedHook>,
 }
+
+/// A hook that a newPayload call runs and waits for once it passed its deadline check
+/// ([`NewPayloadClient::with_checked_hook`]).
+#[cfg(feature = "test-hooks")]
+type CheckedHook = Box<dyn Fn() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
 /// The connection [`NewPayloadClient`]'s calls share.
 #[derive(Default)]
@@ -905,7 +937,23 @@ impl NewPayloadClient {
             metrics,
             shared: Mutex::default(),
             opening: tokio::sync::Mutex::new(()),
+            #[cfg(feature = "test-hooks")]
+            checked: None,
         }
+    }
+
+    /// The same client with `hook` as its checked hook, in place of an earlier one. A test
+    /// seam: each call that has its connection and passed its deadline check runs `hook` and
+    /// waits for it, before it takes its `seq` and builds its request. So a test on the paused
+    /// clock can move the clock between the check and the request's `grpc-timeout`.
+    #[cfg(feature = "test-hooks")]
+    #[must_use]
+    pub fn with_checked_hook<F>(mut self, hook: impl Fn() -> F + Send + Sync + 'static) -> Self
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        self.checked = Some(Box::new(move || Box::pin(hook())));
+        self
     }
 
     /// Sends `envelope`, whose committed bid is `bid`, to the EL, and gives its verdict (see
@@ -948,6 +996,10 @@ impl NewPayloadClient {
         let now = tokio::time::Instant::now();
         if now >= deadline {
             return not_verified(Reason::Timeout);
+        }
+        #[cfg(feature = "test-hooks")]
+        if let Some(hook) = &self.checked {
+            hook().await;
         }
         let seq = self.seq.next();
         let mut request = tonic::Request::new(pb::NewPayloadRequest {
@@ -1066,8 +1118,9 @@ pub type NewPayloadFuture<'a> = Pin<Box<dyn Future<Output = ElVerdict> + Send + 
 
 /// The newPayload call the chain core takes: `engine_newPayloadV5` for an envelope and the bid
 /// it commits to, and the EL's verdict. [`NewPayloadClient`] is the one over engine.v1; the
-/// core is tied to no transport.
-pub trait NewPayload<E: EthSpec>: Send {
+/// core is tied to no transport. The core runs each call on its runtime, off its own thread, so
+/// calls for other envelopes can be out at once.
+pub trait NewPayload<E: EthSpec>: Send + Sync {
     /// The EL's verdict on `envelope`, whose committed bid is `bid`.
     fn new_payload<'a>(
         &'a self,

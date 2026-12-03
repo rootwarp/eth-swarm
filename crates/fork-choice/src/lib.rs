@@ -17,7 +17,8 @@
 //! envelope or a payload attestation message through a [`SignatureVerifier`]. Data
 //! availability and the answer of the execution engine for an envelope come through a
 //! [`DataAvailabilityCheck`] and an [`ExecutionEngine`]. [`on_execution_payload_envelope`]
-//! fills `store.payloads`, and [`invalidate_payloads`] takes out those the EL later found
+//! fills `store.payloads` ([`insert_verified_payload`] for an engine answer that comes after the
+//! handler returned), and [`invalidate_payloads`] takes out those the EL later found
 //! invalid: [`get_weight`] then drops the votes and the proposer boost on their FULL branch, and
 //! [`is_justified_on_invalid_payload`] tells whether the justified block builds on one. The test
 //! seam `testing::mark_payload_verified` (tests only) also fills it, without the checks of the
@@ -48,9 +49,9 @@ pub mod weights;
 
 pub use attestations::{on_attestation, on_attester_slashing, SignatureVerifier};
 pub use envelope::{
-    execution_payload_envelope_signature_set, on_execution_payload_envelope,
-    verify_execution_payload_envelope, DataAvailability, DataAvailabilityCheck, ExecutionEngine,
-    NewPayloadRequestRef, PayloadImport,
+    execution_payload_envelope_signature_set, insert_verified_payload,
+    on_execution_payload_envelope, verify_execution_payload_envelope, DataAvailability,
+    DataAvailabilityCheck, ExecutionEngine, NewPayloadRequestRef, PayloadImport,
 };
 pub use handlers::{
     on_block, on_tick, on_tick_unpruned, prune_after_tick, store_target_checkpoint_state,

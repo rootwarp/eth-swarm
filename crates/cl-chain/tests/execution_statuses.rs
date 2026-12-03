@@ -1010,6 +1010,27 @@ fn an_invalid_for_or_strictly_below_the_finalized_payload_is_an_el_contradiction
     assert_eq!(statuses_of(&statuses, [1, 2]), [Some(Invalid); 2]);
 }
 
+/// INVALID for 6 on 5, with `latestValidHash` 2, waits for 5, which is not recorded. Then finality
+/// at 4 prunes 2, 3 and 4. 5 comes on 3, with SYNCING: the waiting boundary now says that 3, below
+/// finality, is invalid. An EL contradiction.
+#[test]
+fn a_boundary_that_waited_while_finality_passed_it_is_an_el_contradiction() {
+    let mut statuses = ExecutionStatuses::new();
+    chain(
+        &mut statuses,
+        &[
+            (2, 1, OPT),
+            (3, 2, OPT),
+            (4, 3, OPT),
+            (6, 5, invalid(Some(hash(2)))),
+        ],
+    );
+    assert_eq!(statuses.prune_finalized(&hash(4)), 3);
+    assert!(!statuses.el_contradiction());
+    statuses.record(hash(5), hash(3), &OPT);
+    assert!(statuses.el_contradiction());
+}
+
 /// 2 is Invalid, and it loses its full entry to `MAX_INVALID_PAYLOADS` newer Invalid payloads. It
 /// must stay Invalid until finality prunes it. A later SYNCING, ACCEPTED or VALID for it must not
 /// change that, and the gate must refuse it and a payload on it. A new payload on it must be

@@ -6,11 +6,16 @@
 //! it onto one dedicated OS thread, the only mutator of that state. The thread serves the
 //! queues of [`queue`] until each sender is gone, and then returns the core. Each queue is
 //! bounded: an item for a full queue is refused at once ([`SubmitError::Full`]), and the caller
-//! IGNOREs it. When more than one queue holds an item, the thread serves block import first,
-//! then envelope, then gossip commit.
+//! IGNOREs it. The verdict of a newPayload call that ran off the core comes first, then the
+//! blocks that waited for one (see [Envelope import](#envelope-import)). When more than one queue
+//! holds an item, the thread serves block import first, then envelope, then gossip commit. Once
+//! each sender is gone, the thread still applies the verdicts of the calls out, and imports the
+//! blocks that waited for them, before it returns.
 //!
 //! A block import first takes its deadline: the time of [`ChainCore::with_verify_timeout`]
-//! ([`DEFAULT_VERIFY_TIMEOUT`] if not set) from the start of the import. Then the core checks
+//! ([`DEFAULT_VERIFY_TIMEOUT`] if not set) from the start of the import, or the next slot start
+//! of the wall clock if that comes first. The core waits for cl-verify on its own thread, so this
+//! keeps it free for the blocks of the next slot. Then the core checks
 //! the block before any state processing, because the slot loop of the transition costs one
 //! `process_slot` for each slot and the queue senders have no clock and no pre-states. A check
 //! marked *kept* keeps its refusal of the block root (see [Seen roots](#seen-roots)):
@@ -30,7 +35,9 @@
 //!   [Seen roots](#seen-roots)): IGNORE;
 //! - the block builds on the FULL payload of its parent (`get_parent_payload_status`: the bid's
 //!   `parent_block_hash` is the `block_hash` of the bid of the parent pre-state) and the fork
-//!   choice store has not verified that payload (`is_payload_verified`): IGNORE;
+//!   choice store has not verified that payload (`is_payload_verified`): IGNORE. If a newPayload
+//!   call is out for that payload, the block goes on to the check of its proposer signature, and
+//!   waits for the call after it, with no walk (see [Envelope import](#envelope-import));
 //! - the block slot is more than [`PRE_STATE_EPOCHS`] epochs of slots after the slot of the
 //!   parent pre-state: the far-parent path below, in place of the checks that follow here;
 //! - `proposer_index` is past the registry of the pre-state: INVALID, kept;
@@ -133,9 +140,10 @@
 //! (`is_payload_verified`).
 //!
 //! **Fail closed.** While the EL contradiction is set, no block and no envelope reaches the
-//! store (`on_tick`, `on_block` and `on_execution_payload_envelope` are not called), `get_head`
-//! does not run and no forkchoiceUpdated is sent: the head and the last arguments sent stay as
-//! they were. The answer that sets it (newPayload or forkchoiceUpdated) moves nothing, and halts
+//! store (`on_tick`, `on_block`, `on_execution_payload_envelope` and `insert_verified_payload`
+//! are not called, and the late verdict of a newPayload call is not recorded), `get_head` does
+//! not run and no forkchoiceUpdated is sent: the head and the last arguments sent stay as they
+//! were. The answer that sets it (newPayload or forkchoiceUpdated) moves nothing, and halts
 //! the sink ([`ForkchoiceSink::halt`]): queued arguments and the retries of a lost call never
 //! reach the EL, and a later answer is not read. An INVALID for the finalized payload, or with a
 //! `latestValidHash` strictly below it or zero, is such a contradiction; a `latestValidHash`
@@ -188,43 +196,88 @@
 //!
 //! - the EL contradicted itself: IGNORE;
 //! - the fork choice store has verified the payload of `beacon_block_root`
-//!   (`is_payload_verified`), an optimistic one (SYNCING or ACCEPTED) included, or that block is
-//!   not committed, or it has no pre-state in the LRU or else in the fork choice store: IGNORE.
-//!   Its envelope sent again does not check that payload again: its status changes only through
-//!   a later verdict on a descendant or a later fork-choice update;
+//!   (`is_payload_verified`), an optimistic one (SYNCING or ACCEPTED) included: IGNORE. Its
+//!   envelope sent again does not check that payload again: its status changes only through a
+//!   later verdict on a descendant or a later fork-choice update;
+//! - a newPayload call is out for `beacon_block_root`, or for the envelope's
+//!   `payload.block_hash`: IGNORE, with no second VerifyBls call and no second newPayload;
+//! - [`MAX_NEW_PAYLOAD_CALLS`] newPayload calls are out: IGNORE, with no VerifyBls call and no
+//!   newPayload. This comes before the signature check, so it is no proof about the envelope,
+//!   which can come again once a call is back;
+//! - the block is not committed, or it has no pre-state in the LRU or else in the fork choice
+//!   store: IGNORE;
 //! - no data availability check ([`ChainCore::with_data_availability`]) or no engine
 //!   ([`ChainCore::with_engine`]) is set: IGNORE;
 //! - the store does not hold the block, or its data is not available: IGNORE;
-//! - `verify_execution_payload_envelope` on the post-state of the block. The signature goes to
-//!   cl-verify with the deadline of a block import; a failed check is REJECT, no verdict IGNORE.
-//!   Last, the newPayload call runs on the runtime of the core, which waits up to
-//!   [`ChainCore::with_engine_timeout`] ([`DEFAULT_ENGINE_TIMEOUT`], 8 s) for the whole call:
-//!   a call with no verdict by then is dropped, and the core goes on. The core records the
-//!   verdict in its [`ExecutionStatuses`], the only writer of it. If the EL has now contradicted
-//!   itself, the envelope is IGNORE. Else only the table's permit
+//! - `verify_execution_payload_envelope` on the post-state of the block, up to the engine. The
+//!   signature goes to cl-verify with the deadline of a block import, capped at the next slot
+//!   start; a failed check is REJECT, no verdict IGNORE.
+//! - cl-engine sends a call only while the EL's 6 s and its 0.5 s margin fit in the call's wait:
+//!   until its send-by, 1.5 s after its start with the default wait ([`new_payload_send_by`]). A
+//!   send-by at or after the next slot start: IGNORE at once, as TIMEOUT unsent. There is no call,
+//!   nothing is recorded, and the envelope can come again. This is best effort: the core checks it
+//!   when it admits the call, and the client's wait starts only when the task of the call first
+//!   runs. A delay between the two can move the send past the slot start. cl-engine still refuses
+//!   a send after the send-by of that wait.
+//!
+//! Else the newPayload call starts on the runtime of the core, off the core thread, with the
+//! whole wait of [`ChainCore::with_engine_timeout`] ([`DEFAULT_ENGINE_TIMEOUT`], 8 s): the next
+//! slot start does not cut it off. A call with no verdict by then is dropped and counts as a
+//! timeout. The core goes on with its queues, and the envelope has no answer yet. The verdict
+//! comes back to the core as an event of its own, served before the queues, on the core thread:
+//! the task of the call writes nothing. In that turn the core applies it, fail closed:
+//!
+//! - the EL contradicted itself: IGNORE, and nothing is recorded (VALID, SYNCING or ACCEPTED,
+//!   INVALID and a timeout alike). A newPayload call queued in cl-engine before the sink halted,
+//!   or whose task started before and runs only now, still reaches the EL: a wasted call, whose
+//!   verdict is refused here;
+//! - the core records the verdict in its [`ExecutionStatuses`], the only writer of it. If the EL
+//!   has now contradicted itself, the envelope is IGNORE. Else only the table's permit
 //!   ([`ExecutionStatuses::permits_payload_import`]) imports it: INVALID is REJECT, and another
-//!   refusal or no verdict is IGNORE.
+//!   refusal or no verdict is IGNORE. An INVALID makes the verified payloads it reaches leave the
+//!   store (see [A later INVALID](#fork-choice));
+//! - the store no longer holds the block (a prune at finality dropped it), or the block is not
+//!   on the finalized chain: IGNORE, and the store gets no payload (`insert_verified_payload`).
+//!   The verdict stays recorded.
+//!
+//! Then the payload is verified, the head and its forkchoiceUpdated follow in the same turn, and
+//! only then does the envelope get its answer. That turn does not tick: `on_tick` runs before
+//! `get_head` only at a block import, so this head is the one at the time of the last tick. The
+//! caller of the envelope can have stopped waiting: the verdict is applied all the same.
+//!
+//! A block whose bid builds on the FULL payload of a block whose call is out (the bid
+//! `parent_block_hash` is the payload of that call) waits for that verdict, as parent payload
+//! unknown, once it passed the checks of a block import up to its proposer signature. So a block
+//! that its proposer did not sign takes no place. At most [`MAX_HELD_BLOCKS`] blocks wait in all,
+//! each block root once: a repeat, or a block past that, is IGNORE at once. A block that waits is
+//! neither answered nor refused meanwhile. After the verdict it goes through the block import
+//! again from the start, in a turn of its own after the other verdicts that landed and before
+//! the queues: after VALID, SYNCING or ACCEPTED it can commit, after INVALID or a timeout it is
+//! IGNORE, never REJECT. A block on a payload that is not verified and has no call out is IGNORE
+//! at once.
 //!
 //! An imported envelope makes its block's payload verified (VALID, or SYNCING or ACCEPTED: the
 //! table keeps which). A refused one changes nothing but the record of a verdict the EL gave,
 //! and the verified payloads that this record makes `Invalid` (see
-//! [A later INVALID](#fork-choice)). INVALID with a `null` `latestValidHash` says that this payload does not hash to the
-//! `block_hash` it claims, so it records nothing: it refuses that envelope only, and the honest
-//! envelope of the block can still import.
+//! [A later INVALID](#fork-choice)). INVALID with a `null` `latestValidHash` says that this
+//! payload does not hash to the `block_hash` it claims, so it records nothing: it refuses that
+//! envelope only, and the honest envelope of the block can still import.
 //!
 //! An EL contradiction (a VALID payload called INVALID, or the other way round) stays: the spec
 //! asks for manual intervention. From the answer that sets it, that envelope included, each
-//! envelope and block import is IGNORE before any state processing, VerifyBls or newPayload call.
+//! envelope and block import is IGNORE before any state processing or VerifyBls call, and starts
+//! no newPayload call. The task of a call that started before can still send it, and each later
+//! verdict of a call still out is IGNORE: nothing changes.
 //!
 //! Gossip commit is a queue kind only: the core answers each item IGNORE and changes nothing.
 
 use super::advance::{
     advance, block_proposer, walk_slots, AdvanceBudget, Advanced, MAX_ADVANCED_STATES,
 };
-use super::envelope::EnvelopeHooks;
+use super::envelope::{record, EnvelopeHooks};
 use super::seen::Refused;
 use super::snapshot::{max_pre_states, Snapshots, PRE_STATE_EPOCHS};
-use crate::engine::client::{NewPayload, NEW_PAYLOAD_CALL_TIMEOUT};
+use crate::engine::client::{new_payload_send_by, NewPayload, NEW_PAYLOAD_CALL_TIMEOUT};
 use crate::engine::fcu::{
     forkchoice_args, Bid, ForkchoiceArgs, ForkchoiceSink, ForkchoiceView, PayloadStatus,
     CUSTODY_COLUMN_BYTES,
@@ -236,22 +289,22 @@ use crate::import::block::{
 };
 use crate::verify::client::{BlsOutcome, BlsVerifier, UnixClock};
 use consensus_types::gloas::{
-    BeaconState, Checkpoint, SignedBeaconBlock, SignedExecutionPayloadEnvelope,
+    BeaconState, Checkpoint, ExecutionPayloadBid, SignedBeaconBlock, SignedExecutionPayloadEnvelope,
 };
 use consensus_types::primitives::{BLSPubkey, Epoch, Hash32, Root, Slot, ValidatorIndex};
 use consensus_types::signing::DOMAIN_BEACON_PROPOSER;
 use ethswarm_proto::verify::BlsSet;
 use fork_choice::{
-    get_current_slot, get_forkchoice_store, get_head, invalidate_payloads,
+    get_current_slot, get_forkchoice_store, get_head, insert_verified_payload, invalidate_payloads,
     is_justified_on_invalid_payload, is_payload_verified, on_block, on_execution_payload_envelope,
     on_tick_unpruned, prune_after_tick, store_target_checkpoint_state, DataAvailabilityCheck,
-    EnvelopeError, StateProvider, Store,
+    EnvelopeError, PayloadImport, StateProvider, Store,
 };
 use network_config::ChainConfig;
 use state_transition::accessors::get_domain;
 use state_transition::{state_root, BackendError, Preset, StfError};
-use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -262,22 +315,32 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 use tree_hash::TreeHash;
 
-/// The time a block import has for its VerifyBls verdicts, from the start of the import
-/// \[est\]: well inside a slot, so a block that has no verdict by then is IGNOREd and can come
-/// again.
+/// The time a block or envelope import has for its VerifyBls verdicts, from the start of the
+/// import \[est\]: well inside a slot, so a block that has no verdict by then is IGNOREd and can
+/// come again. The next slot start of the wall clock cuts it short: the core is free for the
+/// blocks of the next slot.
 pub const DEFAULT_VERIFY_TIMEOUT: Duration = Duration::from_secs(4);
 
 /// The time an envelope import gives the EL's newPayload verdict, from the start of the call:
 /// the wait of [`NewPayloadClient`](crate::engine::client::NewPayloadClient) for one call, 8 s.
 /// That is the EL's 6 s, cl-engine's 0.5 s margin, and 1.5 s of queue wait. A shorter wait here
-/// would cut off a call that cl-engine sent in time. The core thread waits for it, and no
-/// longer: it is one wait around the whole call, a connection to cl-engine included. The worst
-/// case is a stuck EL. With the engine wait only, an envelope that comes 6 s into its slot
-/// holds the core until 14 s, 2 s past the next slot's proposal. The signature check comes
-/// before that wait and can take up to about 4 s ([`DEFAULT_VERIFY_TIMEOUT`]). With it, that
-/// envelope can hold the core until about 18 s. That is past the next slot's attestation
-/// deadline (3 s into it). Late or re-sent envelopes add more.
+/// would cut off a call that cl-engine sent in time. It is one wait around the whole call, a
+/// connection to cl-engine included. The call runs off the core thread, which is free at the
+/// next slot start, so the call can end after it: its verdict comes back as a later turn of the
+/// core (see [Envelope import](crate::core::actor#envelope-import)). A call starts only if
+/// cl-engine can still send it before the next slot start ([`new_payload_send_by`]).
 pub const DEFAULT_ENGINE_TIMEOUT: Duration = NEW_PAYLOAD_CALL_TIMEOUT;
+
+/// The most blocks that wait for the verdict of a newPayload call that is out for the payload
+/// they build on, across all calls \[est\]. Past it, such a block is IGNORE at once, as a block
+/// on a payload that is not verified.
+pub const MAX_HELD_BLOCKS: usize = 16;
+
+/// The most newPayload calls that are out at once \[est\]: more than a live chain needs, and a
+/// bound on the payloads the calls keep while the EL is slow. Past it, an envelope is IGNORE
+/// before its signature goes to cl-verify, and it can come again. The channel of the verdicts has
+/// room for as many.
+pub const MAX_NEW_PAYLOAD_CALLS: usize = 32;
 
 /// The most slots a block can be ahead of the slot of the wall clock: one slot of clock skew
 /// between the core and the proposer. The gossip rule (`MAXIMUM_GOSSIP_CLOCK_DISPARITY`) is
@@ -331,7 +394,11 @@ pub enum Outcome {
 /// The answer to an item.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Served {
-    /// The place of the item in the order the core served its items, from 1.
+    /// The turn of the core that gave the answer, from 1. Each item of the queues, each verdict
+    /// of a newPayload call and each block tried again after one is a turn of its own. An
+    /// envelope whose newPayload call ran off the core gets its answer in the turn of the
+    /// verdict, and a block that waited for that verdict in a later turn (see
+    /// [Envelope import](crate::core::actor#envelope-import)).
     pub turn: u64,
     /// What the core did.
     pub outcome: Outcome,
@@ -441,7 +508,8 @@ impl<E: Preset> CoreSender<E> {
     /// without one means the core stopped (IGNORE). The core checks the slot of the block
     /// against the wall clock and fork choice before the slot loop (see the module docs). If
     /// the caller drops the receiver, the core stops the import at its next check of the caller
-    /// (IGNORE).
+    /// (IGNORE). A block on the FULL payload of a block whose newPayload call is out waits for
+    /// that call's verdict before its import.
     pub fn import(
         &self,
         block: SignedBeaconBlock<E>,
@@ -453,7 +521,9 @@ impl<E: Preset> CoreSender<E> {
     }
 
     /// Queues `envelope` for import (see the module docs). The answer comes on the receiver; a
-    /// receiver that closes without one means the core stopped (IGNORE).
+    /// receiver that closes without one means the core stopped (IGNORE). An envelope whose
+    /// newPayload call starts is answered once its verdict is back, after the answers to later
+    /// items: the call runs off the core.
     pub fn envelope(
         &self,
         envelope: SignedExecutionPayloadEnvelope<E>,
@@ -488,6 +558,71 @@ enum Item<E: Preset> {
     Import(ImportItem<E>),
     Envelope(EnvelopeItem<E>),
     Gossip(Reply),
+}
+
+/// What a turn of the core serves.
+enum Event<E: Preset> {
+    /// The verdict of a newPayload call that ran off the core.
+    Landed(Landed),
+    Item(Item<E>),
+}
+
+/// A newPayload call that is out, off the core thread (see [Envelope import](#envelope-import)).
+struct Call<E: Preset> {
+    /// `payload.block_hash` of the envelope.
+    hash: Hash32,
+    /// `payload.parent_hash` of the envelope.
+    parent: Hash32,
+    /// The answer channel of the envelope.
+    reply: Reply,
+    /// The blocks on the FULL payload of the call, by block root, which wait for its verdict.
+    held: Vec<(Root, ImportItem<E>)>,
+}
+
+/// The verdict of the newPayload call of the envelope of block `root`.
+struct Landed {
+    root: Root,
+    verdict: ElVerdict,
+}
+
+/// Sends the verdict of a call to the core once, when the task of the call drops it: the
+/// verdict, or [`Reason::Timeout`] if the task ends without one (the engine wait is over, or the
+/// task panicked or was dropped). So each call comes back, and the core does not wait for it in
+/// vain.
+struct Landing {
+    root: Root,
+    verdict: ElVerdict,
+    /// Taken by the drop. The room for the verdict is reserved before the call starts, so the
+    /// send never waits and never fails for want of room.
+    room: Option<mpsc::OwnedPermit<Landed>>,
+}
+
+impl Landing {
+    /// Keeps `verdict`, the EL's answer, for the core.
+    fn answered(&mut self, verdict: ElVerdict) {
+        self.verdict = verdict;
+    }
+}
+
+impl Drop for Landing {
+    fn drop(&mut self) {
+        if let Some(room) = self.room.take() {
+            room.send(Landed {
+                root: self.root,
+                verdict: self.verdict,
+            });
+        }
+    }
+}
+
+/// A newPayload call to start: the envelope passed each check before the engine, and cl-engine
+/// can send the call before the next slot start.
+struct Start<E: Preset> {
+    /// `latest_execution_payload_bid` of the post-state of the block.
+    bid: ExecutionPayloadBid<E>,
+    engine: Arc<dyn NewPayload<E>>,
+    /// The room for its verdict: one of [`MAX_NEW_PAYLOAD_CALLS`].
+    room: mpsc::OwnedPermit<Landed>,
 }
 
 impl<E: Preset> CoreQueue<E> {
@@ -538,7 +673,15 @@ pub struct ChainCore<E: Preset> {
     /// `None` until [`Self::with_data_availability`]: no envelope imports without it.
     data: Option<Box<dyn DataAvailabilityCheck + Send>>,
     /// `None` until [`Self::with_engine`]: no envelope imports without it.
-    engine: Option<Box<dyn NewPayload<E>>>,
+    engine: Option<Arc<dyn NewPayload<E>>>,
+    /// The newPayload calls that are out, by `beacon_block_root` of their envelope.
+    calls: HashMap<Root, Call<E>>,
+    /// Where the task of a call sends its verdict ([`Landing`]).
+    landed: mpsc::Sender<Landed>,
+    /// Where the core takes the verdicts.
+    landing: mpsc::Receiver<Landed>,
+    /// The blocks that waited for a call that is back, to import again.
+    retry: VecDeque<ImportItem<E>>,
     clock: UnixClock,
     turns: u64,
     hooks: Hooks,
@@ -577,6 +720,7 @@ impl<E: Preset> ChainCore<E> {
         if let Some(bid) = bid_of(&store, &store.finalized_checkpoint().root) {
             statuses.prune_finalized(&bid.parent_block_hash);
         }
+        let (landed, landing) = mpsc::channel(MAX_NEW_PAYLOAD_CALLS);
         Ok(Self {
             config,
             genesis_time: state.genesis_time,
@@ -597,6 +741,10 @@ impl<E: Preset> ChainCore<E> {
             gate: None,
             data: None,
             engine: None,
+            calls: HashMap::new(),
+            landed,
+            landing,
+            retry: VecDeque::new(),
             clock: Arc::new(system_clock),
             turns: 0,
             hooks: Hooks::default(),
@@ -631,11 +779,14 @@ impl<E: Preset> ChainCore<E> {
     /// The same core with `engine` as the newPayload call of each envelope import.
     #[must_use]
     pub fn with_engine(mut self, engine: impl NewPayload<E> + 'static) -> Self {
-        self.engine = Some(Box::new(engine));
+        self.engine = Some(Arc::new(engine));
         self
     }
 
-    /// The same core where each newPayload call has `timeout` for the EL's verdict.
+    /// The same core where each newPayload call has `timeout` for the EL's verdict, off the core
+    /// thread: the core does not wait for it. A call starts only if its send-by, for that wait, is
+    /// before the next slot start ([`new_payload_send_by`]). `NewPayloadClient` keeps its own wait,
+    /// [`DEFAULT_ENGINE_TIMEOUT`], so with a shorter `timeout` it can send a call after that.
     #[must_use]
     pub fn with_engine_timeout(mut self, timeout: Duration) -> Self {
         self.engine_timeout = timeout;
@@ -757,8 +908,10 @@ impl<E: Preset> ChainCore<E> {
 
     /// Moves the core onto a new OS thread that serves `queue` (see the module docs). Each
     /// VerifyBls call runs on `runtime`, and the core thread waits for it: the runtime must
-    /// keep running (a current-thread runtime must not block its own thread on the core). The
-    /// thread returns the core once each sender of `queue` is gone and the queues are empty.
+    /// keep running (a current-thread runtime must not block its own thread on the core). Each
+    /// newPayload call runs on `runtime` too, and the core thread does not wait for it: its
+    /// verdict comes back as a later turn. The thread returns the core once each sender of
+    /// `queue` is gone, the queues are empty and no newPayload call is out.
     pub fn spawn<V: BlsVerifier + 'static>(
         self,
         queue: CoreQueue<E>,
@@ -776,36 +929,188 @@ impl<E: Preset> ChainCore<E> {
         verifier: &Arc<V>,
         runtime: &Handle,
     ) -> Self {
-        while let Some(item) = runtime.block_on(queue.next()) {
-            self.turns += 1;
-            let turn = self.turns;
-            // Before the item: the finalized payload of the table, then an answer of the EL to a
-            // forkchoiceUpdated.
-            self.note_finality();
-            self.fcu_answer();
-            let (outcome, reply) = match item {
-                Item::Import(item) => (
-                    self.import(&item.block, &item.reply, verifier, runtime),
-                    item.reply,
-                ),
-                Item::Envelope(item) => (
-                    self.import_envelope(&item.envelope, verifier, runtime),
-                    item.reply,
-                ),
-                Item::Gossip(reply) => (Outcome::Ignored("no gossip commit yet".into()), reply),
+        // `false` once each sender is gone and the queues are empty: the calls out still land.
+        let mut open = true;
+        while open || !self.calls.is_empty() || !self.retry.is_empty() {
+            let next = next_event(&mut self.landing, &mut self.retry, &mut queue, open);
+            let Some(event) = runtime.block_on(next) else {
+                if !open {
+                    // No verdict can come: the core holds a sender of them.
+                    break;
+                }
+                open = false;
+                continue;
             };
-            // A caller that stopped waiting has nothing to answer.
-            let _ = reply.send(Served { turn, outcome });
+            let turn = self.begin_turn();
+            match event {
+                Event::Landed(landed) => self.land(landed, turn),
+                Event::Item(Item::Import(item)) => {
+                    self.answer_import(item, turn, verifier, runtime);
+                }
+                Event::Item(Item::Envelope(EnvelopeItem { envelope, reply })) => {
+                    match self.import_envelope(&envelope, verifier, runtime) {
+                        Ok(start) => self.send_new_payload(*envelope, start, reply, runtime),
+                        Err(outcome) => answer(reply, turn, outcome),
+                    }
+                }
+                Event::Item(Item::Gossip(reply)) => {
+                    answer(reply, turn, Outcome::Ignored("no gossip commit yet".into()));
+                }
+            }
         }
         self
     }
 
+    /// Starts a turn, and gives its number. Before its item or verdict: the finalized payload of
+    /// the table, then an answer of the EL to a forkchoiceUpdated.
+    fn begin_turn(&mut self) -> u64 {
+        self.turns += 1;
+        self.note_finality();
+        self.fcu_answer();
+        self.turns
+    }
+
+    /// Imports the block of `item` and answers it in turn `turn`, or holds it.
+    fn answer_import<V: BlsVerifier + 'static>(
+        &mut self,
+        item: ImportItem<E>,
+        turn: u64,
+        verifier: &Arc<V>,
+        runtime: &Handle,
+    ) {
+        let mut waits = None;
+        let outcome = self.import(&item.block, &item.reply, &mut waits, verifier, runtime);
+        let item = match waits {
+            Some(block_root) => self.hold(block_root, item),
+            None => Some(item),
+        };
+        if let Some(item) = item {
+            answer(item.reply, turn, outcome);
+        }
+    }
+
+    /// Holds `item`, the block `block_root`, for the verdict of the newPayload call that is out
+    /// for the payload it builds on (see [Envelope import](#envelope-import)). It is given back if
+    /// that block waits already, or [`MAX_HELD_BLOCKS`] do. A block whose caller stopped waiting
+    /// is IGNORE after the verdict, so it loses its place here: the same block can come from
+    /// another caller.
+    fn hold(&mut self, block_root: Root, item: ImportItem<E>) -> Option<ImportItem<E>> {
+        let mut held = 0;
+        for call in self.calls.values_mut() {
+            call.held.retain(|(_, item)| !item.reply.is_closed());
+            if call.held.iter().any(|(root, _)| *root == block_root) {
+                return Some(item);
+            }
+            held += call.held.len();
+        }
+        match self.calls.get_mut(&item.block.message.parent_root) {
+            Some(call) if held < MAX_HELD_BLOCKS => {
+                call.held.push((block_root, item));
+                None
+            }
+            _ => Some(item),
+        }
+    }
+
+    /// Starts the newPayload call of `signed` off the core thread (see
+    /// [Envelope import](#envelope-import)). The call runs on `runtime`, with the engine wait,
+    /// and its verdict comes back to the core as a later turn, which answers `reply`.
+    fn send_new_payload(
+        &mut self,
+        signed: SignedExecutionPayloadEnvelope<E>,
+        start: Start<E>,
+        reply: Reply,
+        runtime: &Handle,
+    ) {
+        let envelope = signed.message;
+        let root = envelope.beacon_block_root;
+        let call = Call {
+            hash: envelope.payload.block_hash,
+            parent: envelope.payload.parent_hash,
+            reply,
+            held: Vec::new(),
+        };
+        self.calls.insert(root, call);
+        let Start { bid, engine, room } = start;
+        let mut landing = Landing {
+            root,
+            verdict: ElVerdict::NotVerified(Reason::Timeout),
+            room: Some(room),
+        };
+        let wait = self.engine_timeout;
+        runtime.spawn(async move {
+            let call = engine.new_payload(&envelope, &bid);
+            if let Ok(verdict) = tokio::time::timeout(wait, call).await {
+                landing.answered(verdict);
+            }
+        });
+    }
+
+    /// The verdict of the newPayload call of block `landed.root`, back on the core thread in
+    /// turn `turn`: it is applied ([`Self::apply`]), and its envelope gets the answer. Each block
+    /// that waited for it is tried again in a later turn, after the verdicts that landed too.
+    fn land(&mut self, landed: Landed, turn: u64) {
+        let Some(call) = self.calls.remove(&landed.root) else {
+            return;
+        };
+        let outcome = self.apply(landed.root, &call, &landed.verdict);
+        // Applied also if the caller stopped waiting: the verdict is the EL's.
+        answer(call.reply, turn, outcome);
+        self.retry
+            .extend(call.held.into_iter().map(|(_, item)| item));
+    }
+
+    /// Applies `verdict`, the EL's answer to the newPayload call `call` of the envelope of block
+    /// `root`, fail closed (see [Envelope import](#envelope-import)). The only writer of the
+    /// table and of the payloads of the store here is the core thread.
+    fn apply(&mut self, root: Root, call: &Call<E>, verdict: &ElVerdict) -> Outcome {
+        // No verdict counts after the latch: not VALID, SYNCING or ACCEPTED, not INVALID, and
+        // not a timeout. Nothing is recorded.
+        if self.statuses.el_contradiction() {
+            return Outcome::Ignored(EL_CONTRADICTION.into());
+        }
+        let import = record(&mut self.statuses, call.hash, call.parent, verdict);
+        // The answer that set it is refused too. Else a payload this verdict made `Invalid`
+        // leaves the store, and the head follows.
+        if self.reconcile() {
+            return Outcome::Ignored(EL_CONTRADICTION.into());
+        }
+        if import == PayloadImport::Refused {
+            let hash = call.hash;
+            return match verdict {
+                ElVerdict::Invalid { .. } => {
+                    Outcome::InvalidEnvelope(format!("the EL answered INVALID for payload {hash}"))
+                }
+                _ => Outcome::Ignored(format!(
+                    "the EL's answer {verdict:?} does not import payload {hash}"
+                )),
+            };
+        }
+        // No second call starts for a block while one is out, so this does not happen. A
+        // payload already verified changes nothing.
+        if is_payload_verified(&self.store, root) {
+            return Outcome::Ignored(format!("the payload of block {root} is already verified"));
+        }
+        // The store can have moved on while the call was out: a block that a prune dropped, or
+        // that is no longer on the finalized chain, gets no payload.
+        if let Err(e) = insert_verified_payload(&mut self.store, root) {
+            return Outcome::Ignored(format!("fork choice: {e}"));
+        }
+        // The head and its forkchoiceUpdated follow in this turn, before any later item. No tick
+        // here: `on_tick` runs only at a block import, so `get_head` reads the last store time.
+        self.refresh();
+        Outcome::PayloadVerified { block_root: root }
+    }
+
     /// Imports `block` and commits it only if it imports (see the module docs). `reply` is the
-    /// answer channel of the import: once it is closed, the import stops at the next check.
+    /// answer channel of the import: once it is closed, the import stops at the next check. Sets
+    /// `waits` to the block root if the block can wait for a newPayload call that is out: the
+    /// outcome is its answer only if it does not.
     fn import<V: BlsVerifier + 'static>(
         &mut self,
         block: &SignedBeaconBlock<E>,
         reply: &Reply,
+        waits: &mut Option<Root>,
         verifier: &Arc<V>,
         runtime: &Handle,
     ) -> Outcome {
@@ -840,12 +1145,17 @@ impl<E: Preset> ChainCore<E> {
             return Outcome::Ignored(format!("no pre-state for the parent {parent}"));
         };
         // The store alone: `payload_verified` is `false` for a parent that the LRU dropped.
-        if bid.parent_block_hash == parent_state.latest_execution_payload_bid.block_hash
-            && !is_payload_verified(&self.store, parent)
-        {
-            return Outcome::Ignored(format!(
+        let unverified = bid.parent_block_hash
+            == parent_state.latest_execution_payload_bid.block_hash
+            && !is_payload_verified(&self.store, parent);
+        let ignored = || {
+            Outcome::Ignored(format!(
                 "the payload of the parent {parent} is not verified"
-            ));
+            ))
+        };
+        // With a call out for it, the block can wait, but only once its proposer signed it.
+        if unverified && !self.calls.contains_key(&parent) {
+            return ignored();
         }
         let verdict = |sets: Vec<BlsSet>| verify(runtime, verifier, sets, deadline);
         let slot = block.message.slot;
@@ -873,6 +1183,10 @@ impl<E: Preset> ChainCore<E> {
             if let Some(stop) = signature_stop(&mut self.refused, block_root, block, reply, checked)
             {
                 return stop;
+            }
+            if unverified {
+                *waits = Some(block_root);
+                return ignored();
             }
             parent_state
         } else {
@@ -920,6 +1234,10 @@ impl<E: Preset> ChainCore<E> {
             if let Some(stop) = signature_stop(&mut self.refused, block_root, block, reply, checked)
             {
                 return stop;
+            }
+            if unverified {
+                *waits = Some(block_root);
+                return ignored();
             }
             // The VerifyBls call can take up to the deadline: the slot of the walk is the slot of
             // the clock after it, so the block slot is checked again against that slot.
@@ -1038,70 +1356,86 @@ impl<E: Preset> ChainCore<E> {
         }
     }
 
-    /// Imports `signed` and verifies its block's payload only if it imports (see the module
-    /// docs).
+    /// Checks `signed` up to the engine (see the module docs). `Ok` if its newPayload call is to
+    /// start; else the answer to the envelope.
     fn import_envelope<V: BlsVerifier + 'static>(
         &mut self,
         signed: &SignedExecutionPayloadEnvelope<E>,
         verifier: &Arc<V>,
         runtime: &Handle,
-    ) -> Outcome {
+    ) -> Result<Start<E>, Outcome> {
         let deadline = self.deadline(runtime);
         if self.statuses.el_contradiction() {
-            return Outcome::Ignored(EL_CONTRADICTION.into());
+            return Err(Outcome::Ignored(EL_CONTRADICTION.into()));
         }
         let root = signed.message.beacon_block_root;
         // An optimistic payload too: its envelope sent again does not check it again. The store
         // alone: `payload_verified` is `false` for a block that the LRU dropped.
         if is_payload_verified(&self.store, root) {
-            return Outcome::Ignored(format!("the payload of block {root} is already verified"));
+            return Err(Outcome::Ignored(format!(
+                "the payload of block {root} is already verified"
+            )));
         }
+        // No second VerifyBls call and no second newPayload for a block or a payload whose call
+        // is out.
+        let hash = signed.message.payload.block_hash;
+        if self.calls.contains_key(&root) || self.calls.values().any(|call| call.hash == hash) {
+            return Err(Outcome::Ignored(format!(
+                "a newPayload call for block {root} or payload {hash} is out"
+            )));
+        }
+        // Given back if the import stops before its call starts.
+        let Ok(room) = self.landed.clone().try_reserve_owned() else {
+            return Err(Outcome::Ignored(format!(
+                "{MAX_NEW_PAYLOAD_CALLS} newPayload calls are out"
+            )));
+        };
         let committed = self.committed.contains(&root);
         let state = pre_state(&self.snapshots, &self.store, &root).filter(|_| committed);
         let Some(state) = state else {
-            return Outcome::Ignored(format!("block {root} is not committed with a pre-state"));
+            return Err(Outcome::Ignored(format!(
+                "block {root} is not committed with a pre-state"
+            )));
         };
         // A copy: the state can be the store's, which the envelope check below changes.
         let bid = state.latest_execution_payload_bid.clone();
         let Some(data) = self.data.as_deref() else {
-            return Outcome::Ignored("no data availability check is set".into());
+            return Err(Outcome::Ignored("no data availability check is set".into()));
         };
-        let Some(engine) = self.engine.as_deref() else {
-            return Outcome::Ignored("no newPayload engine is set".into());
+        let Some(engine) = self.engine.clone() else {
+            return Err(Outcome::Ignored("no newPayload engine is set".into()));
         };
         let verdict = |sets: Vec<BlsSet>| verify(runtime, verifier, sets, deadline);
+        let (clock, genesis_time) = (&self.clock, self.genesis_time);
+        let slot_ms = self.config.slot_duration_ms();
+        // cl-engine can still send a call that starts now before the next slot start.
+        let send_by = new_payload_send_by(self.engine_timeout);
+        let in_time = || to_next_slot(clock(), genesis_time, slot_ms) > send_by;
         let hooks = EnvelopeHooks {
             verdict: &verdict,
-            engine,
             data,
-            runtime,
-            timeout: self.engine_timeout,
-            envelope: &signed.message,
-            bid: &bid,
-            statuses: RefCell::new(&mut self.statuses),
-            el: Cell::new(None),
+            in_time: &in_time,
+            send: Cell::new(None),
         };
+        // The engine hook refuses the import, so the store does not change here.
         let checked = on_execution_payload_envelope(&mut self.store, &hooks, signed);
-        let el = hooks.el.get();
-        // The answer that set it is refused too: the hooks refused the payload, so the store did
-        // not change. Else a payload this verdict made `Invalid` leaves the store.
-        if el.is_some() && self.reconcile() {
-            return Outcome::Ignored(EL_CONTRADICTION.into());
-        }
-        match checked {
-            Ok(()) => {
-                self.refresh();
-                Outcome::PayloadVerified { block_root: root }
-            }
+        match (hooks.send.get(), checked) {
+            // Each check before the engine passed.
+            (Some(true), _) => Ok(Start { bid, engine, room }),
+            (Some(false), _) => Err(Outcome::Ignored(TIMEOUT_UNSENT.into())),
             // A block that fork choice no longer holds: no proof about the envelope.
-            Err(fork_choice::Error::InvalidEnvelope(EnvelopeError::UnknownBeaconBlock(_))) => {
-                Outcome::Ignored(format!("fork choice does not hold block {root}"))
+            (
+                None,
+                Err(fork_choice::Error::InvalidEnvelope(EnvelopeError::UnknownBeaconBlock(_))),
+            ) => Err(Outcome::Ignored(format!(
+                "fork choice does not hold block {root}"
+            ))),
+            (None, Err(fork_choice::Error::InvalidEnvelope(e))) => {
+                Err(Outcome::InvalidEnvelope(e.to_string()))
             }
-            Err(fork_choice::Error::InvalidEnvelope(e)) => Outcome::InvalidEnvelope(e.to_string()),
-            Err(e) if matches!(el, Some(ElVerdict::Invalid { .. })) => {
-                Outcome::InvalidEnvelope(format!("the EL answered INVALID: {e}"))
-            }
-            Err(e) => Outcome::Ignored(e.to_string()),
+            (None, Err(e)) => Err(Outcome::Ignored(e.to_string())),
+            // The handler asks the engine before it imports a payload.
+            (None, Ok(())) => Err(Outcome::Ignored("the engine was not asked".into())),
         }
     }
 
@@ -1244,12 +1578,20 @@ impl<E: Preset> ChainCore<E> {
         false
     }
 
-    /// The deadline of the VerifyBls calls of an import that starts now: on the clock of the
-    /// timers of `runtime`. A timeout past the range of `Instant` gives no time at all.
+    /// The deadline of the VerifyBls calls of an import that starts now: the verify timeout, or
+    /// the next slot start of the wall clock if that comes first, so that the core is free for
+    /// the next slot. On the clock of the timers of `runtime`. A timeout past the range of
+    /// `Instant` gives no time at all.
     fn deadline(&self, runtime: &Handle) -> Instant {
+        let left = to_next_slot(
+            (self.clock)(),
+            self.genesis_time,
+            self.config.slot_duration_ms(),
+        );
         let _context = runtime.enter();
         let now = Instant::now();
-        now.checked_add(self.verify_timeout).unwrap_or(now)
+        now.checked_add(self.verify_timeout.min(left))
+            .unwrap_or(now)
     }
 
     /// The slot of the wall clock. `Err` (why, for the log) if `slot` is more than
@@ -1487,6 +1829,43 @@ fn signature_stop<E: Preset>(
     }
 }
 
+/// The time from `now_ms` (Unix milliseconds) to the start of the next slot, on a chain whose
+/// slot 0 starts at `genesis_time` (Unix seconds) and whose slots last `slot_ms`. Before
+/// genesis, the time to genesis.
+fn to_next_slot(now_ms: u128, genesis_time: u64, slot_ms: u64) -> Duration {
+    let genesis_ms = u128::from(genesis_time) * 1000;
+    let slot_ms = u128::from(slot_ms.max(1));
+    let next = match now_ms.checked_sub(genesis_ms) {
+        Some(since) => genesis_ms + (since / slot_ms + 1) * slot_ms,
+        None => genesis_ms,
+    };
+    Duration::from_millis(u64::try_from(next - now_ms).unwrap_or(u64::MAX))
+}
+
+/// The next event of the core: the verdict of a newPayload call first, then a block of `retry`,
+/// then an item of `queue` while it is `open`. `None` once the queues are closed and empty.
+async fn next_event<E: Preset>(
+    landing: &mut mpsc::Receiver<Landed>,
+    retry: &mut VecDeque<ImportItem<E>>,
+    queue: &mut CoreQueue<E>,
+    open: bool,
+) -> Option<Event<E>> {
+    tokio::select! {
+        biased;
+        Some(landed) = landing.recv() => Some(Event::Landed(landed)),
+        // Polled, and so popped, only if no verdict landed.
+        Some(item) = async { retry.pop_front() } => Some(Event::Item(Item::Import(item))),
+        item = queue.next(), if open => item.map(Event::Item),
+        else => None,
+    }
+}
+
+/// Sends `outcome` on `reply` as the answer of turn `turn`. A caller that stopped waiting has
+/// nothing to answer.
+fn answer(reply: Reply, turn: u64, outcome: Outcome) {
+    let _ = reply.send(Served { turn, outcome });
+}
+
 /// The system clock in Unix milliseconds, 0 before 1970 (before any genesis).
 fn system_clock() -> u128 {
     SystemTime::now()
@@ -1536,3 +1915,33 @@ const EL_CONTRADICTION: &str = "the EL contradicted itself: no import until manu
 
 /// The IGNORE reason of an import whose caller dropped the receiver of the answer.
 const CALLER_GONE: &str = "the caller stopped waiting for the answer";
+
+/// The IGNORE reason of an envelope whose newPayload call cl-engine could not send before the
+/// next slot start: no call is made, and the envelope can come again.
+const TIMEOUT_UNSENT: &str =
+    "TIMEOUT unsent: cl-engine cannot send the newPayload call before the next slot start";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The slots count from genesis, in milliseconds. A genesis 5 s after a multiple of the slot
+    /// length moves each slot start by 5 s.
+    #[test]
+    fn the_next_slot_start_counts_from_genesis() {
+        let genesis_time = 1_000_001;
+        let genesis_ms = 1_000_001_000;
+        for (since, left) in [(0, 6_000), (1_000, 5_000), (5_999, 1), (6_000, 6_000)] {
+            assert_eq!(
+                to_next_slot(genesis_ms + since, genesis_time, 6_000),
+                Duration::from_millis(left),
+                "{since} ms after genesis"
+            );
+        }
+        assert_eq!(
+            to_next_slot(genesis_ms - 2_500, genesis_time, 6_000),
+            Duration::from_millis(2_500),
+            "before genesis"
+        );
+    }
+}

@@ -448,3 +448,43 @@ pub fn invalid_on(post: &State) -> Reply {
         lvh: Some(post.latest_block_hash.0),
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Waits on the paused clock.
+
+/// The most wall-clock time the core has for an answer that is due on the frozen clock: the
+/// clock cannot move then, so no Tokio timer bounds the wait.
+pub const WALL_LIMIT: Duration = Duration::from_secs(10);
+
+/// Holds the paused clock still until dropped: Tokio does not auto-advance paused time while a
+/// blocking task runs (`tokio::time::pause`, "Preventing auto-advance"), so only
+/// `tokio::time::advance` moves it.
+pub struct Frozen {
+    _release: std::sync::mpsc::Sender<()>,
+}
+
+pub fn freeze() -> Frozen {
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    tokio::task::spawn_blocking(move || {
+        // Returns once the sender is dropped.
+        let _ = released.recv();
+    });
+    Frozen { _release: release }
+}
+
+/// The output of `fut`, or `None` if it has none within `limit` of wall-clock time.
+pub async fn within_wall<T>(
+    fut: impl std::future::Future<Output = T>,
+    limit: Duration,
+) -> Option<T> {
+    let (done, over) = oneshot::channel::<()>();
+    std::thread::spawn(move || {
+        std::thread::sleep(limit);
+        let _ = done.send(());
+    });
+    tokio::select! {
+        biased;
+        out = fut => Some(out),
+        _ = over => None,
+    }
+}
