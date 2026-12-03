@@ -399,6 +399,29 @@ async fn an_out_of_range_proposer_is_invalid_before_the_transition() {
     }
 }
 
+/// The proposer lookahead of the parent state has the proposer of slot 1, so a block of another
+/// validator costs no VerifyBls call. The core keeps no refusal of it.
+#[tokio::test]
+async fn a_block_of_another_proposer_is_invalid_before_cl_verify() {
+    let f = fixture();
+    let expected = f.block.message.proposer_index;
+    let mut block = f.block;
+    block.message.proposer_index = (expected + 1) % 8;
+    let block_root = block.message.tree_hash_root();
+    let wrong = Outcome::Invalid(StfError::WrongProposer {
+        block: block.message.proposer_index,
+        expected,
+    });
+    let (outcome, core, verify) = import_one(f.core, block, Answer::Valid).await;
+    assert_eq!(outcome, wrong);
+    assert!(
+        verify.calls().is_empty(),
+        "the block must not reach cl-verify"
+    );
+    assert!(!core.is_refused(&block_root), "the core must not keep it");
+    assert_unchanged(&core, f.anchor, block_root);
+}
+
 /// The wait of the fake cl-verify before each answer, in the shared deadline test.
 const STEP: Duration = Duration::from_millis(500);
 

@@ -399,6 +399,17 @@ mod tests {
         );
     }
 
+    /// A lookahead entry past the registry is a fault of the state, not of the block.
+    #[test]
+    fn a_lookahead_entry_past_the_registry_gives_no_proposer() {
+        let mut state = anchor_state();
+        let past = u64::try_from(state.validators.len()).unwrap();
+        for (entry, known) in [(past - 1, true), (past, false)] {
+            *state.proposer_lookahead.get_mut(1).unwrap() = entry;
+            assert_eq!(block_proposer(&state, 1).is_ok(), known, "entry {entry}");
+        }
+    }
+
     #[test]
     fn the_next_epoch_end_is_exact_up_to_the_last_slot() {
         assert_eq!(next_epoch_end(0, 8), Some(7));
