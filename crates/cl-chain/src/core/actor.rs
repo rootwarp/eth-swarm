@@ -36,8 +36,9 @@
 //! - the block builds on the FULL payload of its parent (`get_parent_payload_status`: the bid's
 //!   `parent_block_hash` is the `block_hash` of the bid of the parent pre-state) and the fork
 //!   choice store has not verified that payload (`is_payload_verified`): IGNORE. If a newPayload
-//!   call is out for that payload, the block goes on to the check of its proposer signature, and
-//!   waits for the call after it, with no walk (see [Envelope import](#envelope-import));
+//!   call is out for that payload and the block has a place to wait for it, the block goes on to
+//!   the check of its proposer signature, and waits for the call after it, with no walk (see
+//!   [Envelope import](#envelope-import));
 //! - the block slot is more than [`PRE_STATE_EPOCHS`] epochs of slots after the slot of the
 //!   parent pre-state: the far-parent path below, in place of the checks that follow here;
 //! - `proposer_index` is past the registry of the pre-state: INVALID, kept;
@@ -117,16 +118,19 @@
 //! checkpoint that `get_head` reads (`store_target_checkpoint_state`, with the real
 //! `process_slots`).
 //!
-//! After a commit, an envelope import, or a refusal of the store after the tick of an import (the
-//! tick can move the checkpoints or the head), the head is `get_head` of the store. A new finalized
-//! checkpoint prunes the EL's verdicts at the bid `parent_block_hash` of the finalized block, the
-//! `finalizedBlockHash` of a forkchoiceUpdated ([`ExecutionStatuses::prune_finalized`]; nothing
-//! if the store has no such block). With a sink ([`ChainCore::with_forkchoice_sink`]) the core
-//! sends the forkchoiceUpdated arguments of the head ([`forkchoice_args`]) when they differ from
-//! the last ones it sent. If `get_head` fails, the head stays and no forkchoiceUpdated is sent,
-//! also when the safe or the finalized checkpoint moved: the old head with the new safe or
-//! finalized hash is no fork choice of the store. The last arguments sent stay as they were. The
-//! prune at finality still runs, as it reads only the finalized checkpoint.
+//! After a commit, an envelope import, a payload that left the store, or a refusal of the store
+//! after the tick of an import (the tick can move the checkpoints or the head), the head is
+//! `get_head` of the store. The store ticks to the wall clock first, with the checks of the tick of
+//! an import. So the head follows the time of that turn, not of the last block import, and a
+//! proposer boost of an earlier slot has no weight in it. A new finalized checkpoint prunes the
+//! EL's verdicts at the bid `parent_block_hash` of the finalized block, the `finalizedBlockHash` of
+//! a forkchoiceUpdated ([`ExecutionStatuses::prune_finalized`]; nothing if the store has no such
+//! block). With a sink ([`ChainCore::with_forkchoice_sink`]) the core sends the forkchoiceUpdated
+//! arguments of the head ([`forkchoice_args`]) when they differ from the last ones it sent. If that
+//! tick or `get_head` fails, the head stays and no forkchoiceUpdated is sent, also when the safe or
+//! the finalized checkpoint moved: the old head with the new safe or finalized hash is no fork
+//! choice of the store. The last arguments sent stay as they were. The prune at finality still
+//! runs, as it reads only the finalized checkpoint.
 //!
 //! **A later INVALID.** A newPayload verdict, or an INVALID with a `latestValidHash` that the
 //! EL answers to a forkchoiceUpdated (the core takes one answer of the sink at the start of each
@@ -163,7 +167,10 @@
 //! block before that step, as the step can move the finalized checkpoint too, and after
 //! `on_tick` it runs before the prune of the tick (`on_tick_unpruned`, then `prune_after_tick`),
 //! which can drop a block below the new finalized block. An `Invalid` payload of the justified
-//! block itself is not one: the head can move to its EMPTY node.
+//! block itself is not one: the head can move to its EMPTY node. The tick before `get_head` has the
+//! same check: if it sets the contradiction, there is no new head and no forkchoiceUpdated. What
+//! that turn did before the tick stays: a block is committed, and a payload is verified in the
+//! store, but its envelope is IGNORE.
 //!
 //! # Seen roots
 //!
@@ -240,21 +247,28 @@
 //!   on the finalized chain: IGNORE, and the store gets no payload (`insert_verified_payload`).
 //!   The verdict stays recorded.
 //!
-//! Then the payload is verified, the head and its forkchoiceUpdated follow in the same turn, and
-//! only then does the envelope get its answer. That turn does not tick: `on_tick` runs before
-//! `get_head` only at a block import, so this head is the one at the time of the last tick. The
-//! caller of the envelope can have stopped waiting: the verdict is applied all the same.
+//! Then the payload is verified, the store ticks to the wall clock, the head and its
+//! forkchoiceUpdated follow in the same turn, and only then does the envelope get its answer. If
+//! that tick sets the EL contradiction (see [Fork choice](#fork-choice)), the envelope is IGNORE.
+//! The caller of the envelope can have stopped waiting: the verdict is applied all the same.
 //!
 //! A block whose bid builds on the FULL payload of a block whose call is out (the bid
 //! `parent_block_hash` is the payload of that call) waits for that verdict, as parent payload
-//! unknown, once it passed the checks of a block import up to its proposer signature. So a block
-//! that its proposer did not sign takes no place. At most [`MAX_HELD_BLOCKS`] blocks wait in all,
-//! each block root once: a repeat, or a block past that, is IGNORE at once. A block that waits is
-//! neither answered nor refused meanwhile. After the verdict it goes through the block import
-//! again from the start, in a turn of its own after the other verdicts that landed and before
-//! the queues: after VALID, SYNCING or ACCEPTED it can commit, after INVALID or a timeout it is
-//! IGNORE, never REJECT. A block on a payload that is not verified and has no call out is IGNORE
-//! at once.
+//! unknown, once it passed the checks of a block import up to its proposer signature. Each block
+//! root waits once. At most [`MAX_HELD_BLOCKS_PER_PROPOSER_PER_SLOT`] blocks with the same slot and
+//! proposer index wait, so a proposer that equivocates takes no place of another one, and
+//! [`MAX_HELD_BLOCKS`] bounds the memory of all that wait. The order is:
+//!
+//! - the same block waits already, or one of the two bounds leaves it no place: IGNORE at once,
+//!   with no VerifyBls call. This reads the unsigned message, so it only refuses;
+//! - the proposer signature. Only a block that passes it takes its place: a block that its proposer
+//!   did not sign takes none.
+//!
+//! A block that waits is neither answered nor refused meanwhile. After the verdict it goes through
+//! the block import again from the start, in a turn of its own after the other verdicts that landed
+//! and before the queues: after VALID, SYNCING or ACCEPTED it can commit, after INVALID or a
+//! timeout it is IGNORE, never REJECT. A block on a payload that is not verified and has no call
+//! out is IGNORE at once.
 //!
 //! An imported envelope makes its block's payload verified (VALID, or SYNCING or ACCEPTED: the
 //! table keeps which). A refused one changes nothing but the record of a verdict the EL gave,
@@ -332,9 +346,19 @@ pub const DEFAULT_VERIFY_TIMEOUT: Duration = Duration::from_secs(4);
 pub const DEFAULT_ENGINE_TIMEOUT: Duration = NEW_PAYLOAD_CALL_TIMEOUT;
 
 /// The most blocks that wait for the verdict of a newPayload call that is out for the payload
-/// they build on, across all calls \[est\]. Past it, such a block is IGNORE at once, as a block
-/// on a payload that is not verified.
-pub const MAX_HELD_BLOCKS: usize = 16;
+/// they build on, across all calls and proposers \[est\]: a bound on their memory. It is the places
+/// of 32 pairs of a slot and a proposer ([`MAX_HELD_BLOCKS_PER_PROPOSER_PER_SLOT`]). A call is out
+/// for 8 s at most and a slot has one proposer, so an honest chain fills the places of a few pairs,
+/// and the cap of one pair binds first. The core does not check here that the signer is the
+/// proposer of the slot, so signed blocks of 32 pairs can fill it. Past it, such a block is IGNORE
+/// at once, as a block on a payload that is not verified.
+pub const MAX_HELD_BLOCKS: usize = 64;
+
+/// The most blocks of one proposer at one slot that wait for the verdict of a newPayload call,
+/// across all calls \[est\]. An honest proposer signs one. Two keep both blocks of an equivocation,
+/// and a proposer that signs more takes no place of another one. Past it, such a block is IGNORE
+/// at once.
+pub const MAX_HELD_BLOCKS_PER_PROPOSER_PER_SLOT: usize = 2;
 
 /// The most newPayload calls that are out at once \[est\]: more than a live chain needs, and a
 /// bound on the payloads the calls keep while the EL is slow. Past it, an envelope is IGNORE
@@ -989,27 +1013,41 @@ impl<E: Preset> ChainCore<E> {
         }
     }
 
-    /// Holds `item`, the block `block_root`, for the verdict of the newPayload call that is out
-    /// for the payload it builds on (see [Envelope import](#envelope-import)). It is given back if
-    /// that block waits already, or [`MAX_HELD_BLOCKS`] do. A block whose caller stopped waiting
-    /// is IGNORE after the verdict, so it loses its place here: the same block can come from
+    /// `true` if the block `block_root` can wait for the verdict of a newPayload call: one is out
+    /// for the payload of its parent, the block does not wait already, and it has a place
+    /// ([`MAX_HELD_BLOCKS_PER_PROPOSER_PER_SLOT`], [`MAX_HELD_BLOCKS`]). A block whose caller stopped
+    /// waiting is IGNORE after the verdict, so it has no place here: the same block can come from
     /// another caller.
+    fn can_wait(&self, block_root: Root, block: &SignedBeaconBlock<E>) -> bool {
+        let (mut held, mut of_proposer) = (0, 0);
+        for (root, item) in self.calls.values().flat_map(|call| &call.held) {
+            if item.reply.is_closed() {
+                continue;
+            }
+            if *root == block_root {
+                return false;
+            }
+            held += 1;
+            of_proposer += usize::from(proposal(&item.block) == proposal(block));
+        }
+        self.calls.contains_key(&block.message.parent_root)
+            && of_proposer < MAX_HELD_BLOCKS_PER_PROPOSER_PER_SLOT
+            && held < MAX_HELD_BLOCKS
+    }
+
+    /// Holds `item`, the block `block_root`, for the verdict of the newPayload call that is out
+    /// for the payload it builds on (see [Envelope import](#envelope-import)). Its import found a
+    /// place for it ([`Self::can_wait`]) and then its proposer signature valid. Only this thread
+    /// takes places, so that place is still free. `item` is given back if no such call is out.
     fn hold(&mut self, block_root: Root, item: ImportItem<E>) -> Option<ImportItem<E>> {
-        let mut held = 0;
         for call in self.calls.values_mut() {
             call.held.retain(|(_, item)| !item.reply.is_closed());
-            if call.held.iter().any(|(root, _)| *root == block_root) {
-                return Some(item);
-            }
-            held += call.held.len();
         }
-        match self.calls.get_mut(&item.block.message.parent_root) {
-            Some(call) if held < MAX_HELD_BLOCKS => {
-                call.held.push((block_root, item));
-                None
-            }
-            _ => Some(item),
-        }
+        let Some(call) = self.calls.get_mut(&item.block.message.parent_root) else {
+            return Some(item);
+        };
+        call.held.push((block_root, item));
+        None
     }
 
     /// Starts the newPayload call of `signed` off the core thread (see
@@ -1094,11 +1132,15 @@ impl<E: Preset> ChainCore<E> {
         // The store can have moved on while the call was out: a block that a prune dropped, or
         // that is no longer on the finalized chain, gets no payload.
         if let Err(e) = insert_verified_payload(&mut self.store, root) {
-            return Outcome::Ignored(format!("fork choice: {e}"));
+            return Outcome::Ignored(refused(e));
         }
-        // The head and its forkchoiceUpdated follow in this turn, before any later item. No tick
-        // here: `on_tick` runs only at a block import, so `get_head` reads the last store time.
+        // The store ticks to the wall clock, and the head and its forkchoiceUpdated follow, in this
+        // turn, before any later item.
         self.refresh();
+        // That tick can set it, and then there is no head for the payload.
+        if self.statuses.el_contradiction() {
+            return Outcome::Ignored(EL_CONTRADICTION.into());
+        }
         Outcome::PayloadVerified { block_root: root }
     }
 
@@ -1153,8 +1195,9 @@ impl<E: Preset> ChainCore<E> {
                 "the payload of the parent {parent} is not verified"
             ))
         };
-        // With a call out for it, the block can wait, but only once its proposer signed it.
-        if unverified && !self.calls.contains_key(&parent) {
+        // With a call out for it, the block can wait, but it takes its place only once its
+        // proposer signed it. A block that has no place costs no VerifyBls call.
+        if unverified && !self.can_wait(block_root, block) {
             return ignored();
         }
         let verdict = |sets: Vec<BlsSet>| verify(runtime, verifier, sets, deadline);
@@ -1449,12 +1492,27 @@ impl<E: Preset> ChainCore<E> {
         post: &BeaconState<E>,
         verdict: &dyn Fn(Vec<BlsSet>) -> BlsOutcome,
     ) -> Result<(), String> {
+        self.tick()?;
         let provider = Provider {
-            post,
+            post: Some(post),
             config: &self.config,
             verdict,
         };
-        let refused = |e: fork_choice::Error| format!("fork choice: {e}");
+        keep_justified_state(&mut self.store, &provider);
+        let justified = self.store.justified_checkpoint().clone();
+        let finalized = self.store.finalized_checkpoint().root;
+        on_block(&mut self.store, &provider, block).map_err(refused)?;
+        let sink = self.sink.as_deref();
+        check_justified(&self.store, &mut self.statuses, sink, &justified, finalized)?;
+        keep_justified_state(&mut self.store, &provider);
+        Ok(())
+    }
+
+    /// `on_tick` of the store with the wall clock, for a block import and for [`Self::refresh`].
+    /// `Err` is why the caller stops: a refusal of the store, or the EL contradiction if the tick
+    /// moved the justified checkpoint onto an invalid payload ([`check_justified`]). The caller
+    /// keeps the state of a justified checkpoint that moved ([`keep_justified_state`]).
+    fn tick(&mut self) -> Result<(), String> {
         // The time of the store never goes back.
         let now = u64::try_from((self.clock)()).unwrap_or(u64::MAX);
         let now = now.max(self.store.time_ms());
@@ -1465,22 +1523,34 @@ impl<E: Preset> ChainCore<E> {
         // Before the prune of the tick, which can drop a block below the new finalized block.
         check_justified(&self.store, &mut self.statuses, sink, &justified, finalized)?;
         prune_after_tick(&mut self.store);
-        keep_justified_state(&mut self.store, &provider);
-        let justified = self.store.justified_checkpoint().clone();
-        let finalized = self.store.finalized_checkpoint().root;
-        on_block(&mut self.store, &provider, block).map_err(refused)?;
-        check_justified(&self.store, &mut self.statuses, sink, &justified, finalized)?;
-        keep_justified_state(&mut self.store, &provider);
         Ok(())
     }
 
     /// After a commit, an envelope import, a payload that left the store or an import that the
-    /// store refused after its tick: the prune at finality, the head and the forkchoiceUpdated
-    /// (see [Fork choice](#fork-choice)). Nothing while the EL contradiction is set, and no new
-    /// head and no forkchoiceUpdated while `get_head` fails.
+    /// store refused after its tick: the tick to the wall clock ([`Self::tick`]), the prune at
+    /// finality, the head and the forkchoiceUpdated (see [Fork choice](#fork-choice)). Nothing, no
+    /// tick either, while the EL contradiction is set, and no new head and no forkchoiceUpdated
+    /// while the tick or `get_head` fails.
     fn refresh(&mut self) {
         if self.statuses.el_contradiction() {
             return;
+        }
+        let justified = self.store.justified_checkpoint().clone();
+        if let Err(why) = self.tick() {
+            tracing::warn!(%why, "fork choice did not tick: the head stays, no forkchoiceUpdated");
+            return;
+        }
+        if *self.store.justified_checkpoint() != justified {
+            // The epoch boundaries of `process_slots` need a verdict only for a deposit of a key
+            // that is not in the registry, which no VerifyBls call can give. Without that state
+            // `get_head` fails, the head stays, and the next block import tries again.
+            let verdict = |_: Vec<BlsSet>| BlsOutcome::NoVerdict("no VerifyBls call".into());
+            let provider = Provider {
+                post: None,
+                config: &self.config,
+                verdict: &verdict,
+            };
+            keep_justified_state(&mut self.store, &provider);
         }
         // It reads only the finalized checkpoint, so it does not wait for a head.
         self.note_finality();
@@ -1620,10 +1690,16 @@ impl<E: Preset> ChainCore<E> {
     }
 }
 
+/// Why a handler of the fork choice store refused, for the log.
+fn refused(e: fork_choice::Error) -> String {
+    format!("fork choice: {e}")
+}
+
 /// The state transition of fork choice for one block: the post-state that the core computed
 /// for it, and `process_slots` with the VerifyBls calls of the import.
 struct Provider<'a, E: Preset> {
-    post: &'a BeaconState<E>,
+    /// `None` for a tick alone, where no block goes to the store.
+    post: Option<&'a BeaconState<E>>,
     config: &'a ChainConfig,
     verdict: &'a dyn Fn(Vec<BlsSet>) -> BlsOutcome,
 }
@@ -1634,7 +1710,10 @@ impl<E: Preset> StateProvider<E> for Provider<'_, E> {
         state: &mut BeaconState<E>,
         _: &SignedBeaconBlock<E>,
     ) -> Result<(), StfError> {
-        state.clone_from(self.post);
+        let post = self.post.ok_or_else(|| {
+            StfError::SignatureBackend(BackendError("a tick has no post-state".into()))
+        })?;
+        state.clone_from(post);
         Ok(())
     }
 
@@ -1762,6 +1841,12 @@ impl<E: Preset> ForkchoiceView for View<'_, E> {
     fn justified_root(&self) -> Root {
         self.store.justified_checkpoint().root
     }
+}
+
+/// The slot and the proposer index of `block`: what its place is counted for while it waits for a
+/// newPayload call ([`MAX_HELD_BLOCKS_PER_PROPOSER_PER_SLOT`]).
+fn proposal<E: Preset>(block: &SignedBeaconBlock<E>) -> (Slot, ValidatorIndex) {
+    (block.message.slot, block.message.proposer_index)
 }
 
 /// `true` if validator `index` is in the registry of `state`.
