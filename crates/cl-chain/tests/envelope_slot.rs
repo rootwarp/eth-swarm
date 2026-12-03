@@ -1554,9 +1554,14 @@ fn the_core_returns_after_its_runtime_is_gone() {
         .core
         .spawn(queue, verify, runtime.handle().clone())
         .unwrap();
+    // The idle core waits for its slot timer, before and after the runtime is gone.
+    let idle = || std::thread::sleep(ms(200));
     sender.gossip().unwrap().blocking_recv().unwrap();
+    idle();
     drop(runtime);
+    idle();
     sender.gossip().unwrap().blocking_recv().unwrap();
+    idle();
     drop(sender);
     let core = writer.join().expect("the core must not panic");
     assert_eq!(core.head().block_root, f.anchor.block_root);
