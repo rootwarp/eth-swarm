@@ -11,7 +11,7 @@ pub mod snapshot;
 pub use actor::{
     queue, AnchorError, ChainCore, CoreQueue, CoreSender, Head, Outcome, Served, SubmitError,
     DEFAULT_ENGINE_TIMEOUT, DEFAULT_VERIFY_TIMEOUT, MAX_FUTURE_SLOTS, MAX_HELD_BLOCKS,
-    MAX_REFUSED_ROOTS,
+    MAX_NEW_PAYLOAD_CALLS, MAX_REFUSED_ROOTS,
 };
 pub use advance::{
     MAX_ADVANCED_STATES, MAX_ADVANCE_BUDGET_PROPOSERS, MAX_ADVANCE_EPOCHS,

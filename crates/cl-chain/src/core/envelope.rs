@@ -252,4 +252,68 @@ mod tests {
         assert_eq!(statuses.status(&hash(2)), Some(ExecutionStatus::Valid));
         assert!(statuses.permits_payload_import(&hash(2), &hash(1), &ElVerdict::Valid));
     }
+
+    /// After the latch, [`record`] alone refuses each answer and writes nothing to the table:
+    /// VALID, SYNCING and INVALID alike.
+    #[test]
+    fn after_the_latch_record_writes_nothing() {
+        let invalid = ElVerdict::Invalid {
+            latest_valid_hash: Some(hash(4)),
+        };
+        for verdict in [ElVerdict::Valid, ElVerdict::Optimistic, invalid] {
+            let mut statuses = contradicted();
+            assert_eq!(
+                recorded(&mut statuses, 5, 4, verdict),
+                PayloadImport::Refused,
+                "{verdict:?}"
+            );
+            assert_eq!(
+                statuses.status(&hash(5)),
+                None,
+                "{verdict:?}: nothing written"
+            );
+            assert_eq!(statuses.len(), 1, "{verdict:?}");
+            assert!(statuses.el_contradiction());
+        }
+    }
+
+    /// Finality moves while a newPayload call is out. The table has `2`, `3` on `2` and `4` on
+    /// `3`, optimistic, and finality at `4` prunes them: `1` to `4` are at or below finality.
+    /// Then the late INVALID of the call comes, with `2` as `latestValidHash`. For the payload
+    /// `5` of a fork block on `3`, it says that `3` is invalid; for `3` itself, the payload of a
+    /// sibling root, it says so too. Each is an EL contradiction: refused, and nothing is
+    /// recorded, so no payload at or below finality becomes `Invalid`. An INVALID for `6` on the
+    /// finalized payload `4`, with `4` as `latestValidHash`, is no contradiction.
+    #[test]
+    fn a_late_invalid_that_reaches_below_finality_sets_the_latch_and_records_nothing() {
+        let finalized_at_4 = || {
+            let mut statuses = ExecutionStatuses::new();
+            for (n, parent) in [(2, 1), (3, 2), (4, 3)] {
+                statuses.record(hash(n), hash(parent), &ElVerdict::Optimistic);
+            }
+            assert_eq!(statuses.prune_finalized(&hash(4)), 3);
+            statuses
+        };
+        let invalid = |n| ElVerdict::Invalid {
+            latest_valid_hash: Some(hash(n)),
+        };
+        for (n, parent) in [(5, 3), (3, 2)] {
+            let mut statuses = finalized_at_4();
+            assert_eq!(
+                recorded(&mut statuses, n, parent, invalid(2)),
+                PayloadImport::Refused,
+                "{n} on {parent}"
+            );
+            assert!(statuses.el_contradiction(), "{n} on {parent}");
+            assert_eq!(statuses.status(&hash(n)), None, "{n}: nothing recorded");
+            assert!(statuses.is_empty(), "{n} on {parent}");
+        }
+        let mut statuses = finalized_at_4();
+        assert_eq!(
+            recorded(&mut statuses, 6, 4, invalid(4)),
+            PayloadImport::Refused
+        );
+        assert!(!statuses.el_contradiction());
+        assert_eq!(statuses.status(&hash(6)), Some(ExecutionStatus::Invalid));
+    }
 }

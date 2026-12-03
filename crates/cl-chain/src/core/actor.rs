@@ -321,6 +321,9 @@ pub const DEFAULT_ENGINE_TIMEOUT: Duration = NEW_PAYLOAD_CALL_TIMEOUT;
 /// on a payload that is not verified.
 pub const MAX_HELD_BLOCKS: usize = 16;
 
+/// The most newPayload calls that are out at once \[est\].
+pub const MAX_NEW_PAYLOAD_CALLS: usize = 32;
+
 /// The most slots a block can be ahead of the slot of the wall clock: one slot of clock skew
 /// between the core and the proposer. The gossip rule (`MAXIMUM_GOSSIP_CLOCK_DISPARITY`) is
 /// tighter, but it is for gossip validation, and no code reads that config value yet. A block
@@ -1868,3 +1871,28 @@ const CALLER_GONE: &str = "the caller stopped waiting for the answer";
 /// next slot start: no call is made, and the envelope can come again.
 const TIMEOUT_UNSENT: &str =
     "TIMEOUT unsent: cl-engine cannot send the newPayload call before the next slot start";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The slots count from genesis, in milliseconds. A genesis 5 s after a multiple of the slot
+    /// length moves each slot start by 5 s.
+    #[test]
+    fn the_next_slot_start_counts_from_genesis() {
+        let genesis_time = 1_000_001;
+        let genesis_ms = 1_000_001_000;
+        for (since, left) in [(0, 6_000), (1_000, 5_000), (5_999, 1), (6_000, 6_000)] {
+            assert_eq!(
+                to_next_slot(genesis_ms + since, genesis_time, 6_000),
+                Duration::from_millis(left),
+                "{since} ms after genesis"
+            );
+        }
+        assert_eq!(
+            to_next_slot(genesis_ms - 2_500, genesis_time, 6_000),
+            Duration::from_millis(2_500),
+            "before genesis"
+        );
+    }
+}
