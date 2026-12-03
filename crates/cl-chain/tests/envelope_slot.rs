@@ -17,6 +17,7 @@ mod el;
 #[allow(dead_code)]
 mod support;
 
+use cl_chain::core::snapshot::PRE_STATE_EPOCHS;
 use cl_chain::core::{
     queue, ChainCore, CoreSender, Head, Outcome, Served, MAX_HELD_BLOCKS, MAX_NEW_PAYLOAD_CALLS,
 };
@@ -26,7 +27,7 @@ use cl_chain::engine::verdict::{map_json, ElVerdict, ExecutionStatus, Reason};
 use cl_chain::verify::client::{BlsOutcome, BlsVerifier};
 use consensus_types::gloas::{Checkpoint, ExecutionPayloadBid, ExecutionPayloadEnvelope};
 use consensus_types::primitives::{BLSSignature, Bytes32, Hash32};
-use consensus_types::Minimal;
+use consensus_types::{EthSpec, Minimal};
 use el::{
     commit_all, empty_child, freeze, full_child, full_child_at, hash, payload_block, root,
     within_wall, Block, Data, Envelope, State, WALL_LIMIT,
@@ -1256,6 +1257,39 @@ async fn a_block_whose_caller_left_waits_again_for_another_caller() {
     call.answer(ElVerdict::Valid);
     assert_eq!(due(&mut answer, "the envelope").await, verified(&p));
     assert_eq!(due(&mut again, "the block").await, committed(&c));
+    live.stop().await;
+}
+
+/// A block far after its parent waits for the call of the parent's payload too, once its proposer
+/// signature passed, and costs no walk over the empty slots meanwhile. After VALID it walks and
+/// commits.
+#[tokio::test(start_paused = true)]
+async fn a_block_far_after_its_parent_waits_without_a_walk() {
+    let f = fixture();
+    let (p, post) = payload_block(&f, 0xa6, 1);
+    let far = p.message.slot + PRE_STATE_EPOCHS * Minimal::slots_per_epoch() + 1;
+    let (c, _) = full_child_at(&f.config, &p, &post, far, 0xa7);
+    let Fixture { core, config, .. } = f;
+    let verify = FakeVerify::new(Answer::Valid);
+    let core = commit_all(core, &[&p], &verify).await;
+    let walks = Arc::new(AtomicUsize::new(0));
+    let hook = Arc::clone(&walks);
+    let core = core.with_walk_hook(move |_| {
+        hook.fetch_add(1, Ordering::SeqCst);
+    });
+    let _frozen = freeze();
+    let mut live = Live::start(core, &verify);
+    let mut answer = live.envelope(envelope_of(&p, &post, &config));
+    let call = live.call().await;
+    let mut held = live.block(&c);
+    let mut gossip = live.gossip();
+    soon(&mut gossip, "a gossip item after the block").await;
+    waits(&mut held, "the block");
+    assert_eq!(walks.load(Ordering::SeqCst), 0, "no walk while it waits");
+    call.answer(ElVerdict::Valid);
+    assert_eq!(due(&mut answer, "the envelope").await, verified(&p));
+    assert_eq!(due(&mut held, "the block").await, committed(&c));
+    assert!(walks.load(Ordering::SeqCst) > 0);
     live.stop().await;
 }
 
