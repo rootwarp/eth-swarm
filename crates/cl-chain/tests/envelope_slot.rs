@@ -1687,6 +1687,34 @@ async fn a_store_behind_the_wall_clock_catches_up_with_no_event() {
     assert_eq!(sent.count(), updates + 1, "the head changed once");
 }
 
+/// An item that ticks nothing does not stop a store that catches up. The wall clock is three caps
+/// after the store, and a block and a gossip item are in the queue. The import of the block ticks one
+/// cap. After the gossip item, the core ticks two more caps in two turns, with no slot start.
+#[tokio::test(start_paused = true)]
+async fn a_store_that_catches_up_goes_on_after_an_item() {
+    let f = fixture();
+    let (p, _) = payload_block(&f, 0xda, 1);
+    let wall = slot_start(&f, 3 * MAX_TICK_SLOTS_PER_TURN);
+    let sent = Sent::default();
+    let core = f
+        .core
+        .with_clock(clock_at(wall))
+        .with_forkchoice_sink(sent.clone(), [0; CUSTODY_COLUMN_BYTES]);
+    let _frozen = freeze();
+    let (sender, queue) = queue::<Minimal>(QUEUE);
+    let _answers = (sender.import(p).unwrap(), sender.gossip().unwrap());
+    let verify = FakeVerify::new(Answer::Valid);
+    let writer = core.spawn(queue, verify, Handle::current()).unwrap();
+    until("the core must tick in two turns after the items", || {
+        sent.turns() >= 4
+    })
+    .await;
+    drop(sender);
+    let core = tokio::task::spawn_blocking(move || writer.join().unwrap());
+    let core = core.await.unwrap();
+    assert_eq!(u128::from(core.fork_choice().time_ms()), wall);
+}
+
 /// A store behind the wall clock does not catch up after the EL contradiction. The wall clock jumps
 /// ten caps forward, into epoch 1 and past it. The first tick stops at the cap, and it sets the
 /// contradiction. Then the core has no more turns, the store and the head stay, and the core sends
