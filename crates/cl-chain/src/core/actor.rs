@@ -1699,8 +1699,12 @@ impl<E: Preset> ChainCore<E> {
     }
 
     /// A new finalized checkpoint of the store prunes the EL's verdicts at the bid
-    /// `parent_block_hash` of its block, which the table keeps as the finalized payload.
+    /// `parent_block_hash` of its block, which the table keeps as the finalized payload. Nothing
+    /// while the EL contradiction is set: the table does not change then.
     fn note_finality(&mut self) {
+        if self.statuses.el_contradiction() {
+            return;
+        }
         let finalized = self.store.finalized_checkpoint();
         if *finalized != self.finalized {
             if let Some(bid) = bid_of(&self.store, &finalized.root) {
