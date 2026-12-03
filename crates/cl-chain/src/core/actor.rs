@@ -6,10 +6,11 @@
 //! it onto one dedicated OS thread, the only mutator of that state. The thread serves the
 //! queues of [`queue`] until each sender is gone, and then returns the core. Each queue is
 //! bounded: an item for a full queue is refused at once ([`SubmitError::Full`]), and the caller
-//! IGNOREs it. The verdict of a newPayload call that ran off the core comes first (see
-//! [Envelope import](#envelope-import)). When more than one queue holds an item, the thread
-//! serves block import first, then envelope, then gossip commit. Once each sender is gone, the
-//! thread still applies the verdicts of the calls out before it returns.
+//! IGNOREs it. The verdict of a newPayload call that ran off the core comes first, then the
+//! blocks that waited for one (see [Envelope import](#envelope-import)). When more than one queue
+//! holds an item, the thread serves block import first, then envelope, then gossip commit. Once
+//! each sender is gone, the thread still applies the verdicts of the calls out, and imports the
+//! blocks that waited for them, before it returns.
 //!
 //! A block import first takes its deadline: the time of [`ChainCore::with_verify_timeout`]
 //! ([`DEFAULT_VERIFY_TIMEOUT`] if not set) from the start of the import, or the next slot start
@@ -245,7 +246,8 @@
 //! that its proposer did not sign takes no place. At most [`MAX_HELD_BLOCKS`] blocks wait in all,
 //! each block root once: a repeat, or a block past that, is IGNORE at once. A block that waits is
 //! neither answered nor refused meanwhile. After the verdict it goes through the block import
-//! again from the start, in a turn of its own: after VALID, SYNCING or ACCEPTED it can commit,
+//! again from the start, in a turn of its own after the other verdicts that landed and before
+//! the queues: after VALID, SYNCING or ACCEPTED it can commit,
 //! after INVALID or a timeout it is IGNORE, never REJECT. A block on a payload that is not
 //! verified and has no call out is IGNORE at once.
 //!
@@ -296,7 +298,7 @@ use network_config::ChainConfig;
 use state_transition::accessors::get_domain;
 use state_transition::{state_root, BackendError, Preset, StfError};
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -672,6 +674,8 @@ pub struct ChainCore<E: Preset> {
     landed: mpsc::Sender<Landed>,
     /// Where the core takes the verdicts.
     landing: mpsc::Receiver<Landed>,
+    /// The blocks that waited for a call that is back, to import again.
+    retry: VecDeque<ImportItem<E>>,
     clock: UnixClock,
     turns: u64,
     hooks: Hooks,
@@ -734,6 +738,7 @@ impl<E: Preset> ChainCore<E> {
             calls: HashMap::new(),
             landed,
             landing,
+            retry: VecDeque::new(),
             clock: Arc::new(system_clock),
             turns: 0,
             hooks: Hooks::default(),
@@ -920,9 +925,9 @@ impl<E: Preset> ChainCore<E> {
     ) -> Self {
         // `false` once each sender is gone and the queues are empty: the calls out still land.
         let mut open = true;
-        while open || !self.calls.is_empty() {
-            let Some(event) = runtime.block_on(next_event(&mut self.landing, &mut queue, open))
-            else {
+        while open || !self.calls.is_empty() || !self.retry.is_empty() {
+            let next = next_event(&mut self.landing, &mut self.retry, &mut queue, open);
+            let Some(event) = runtime.block_on(next) else {
                 if !open {
                     // No verdict can come: the core holds a sender of them.
                     break;
@@ -932,7 +937,7 @@ impl<E: Preset> ChainCore<E> {
             };
             let turn = self.begin_turn();
             match event {
-                Event::Landed(landed) => self.land(landed, turn, verifier, runtime),
+                Event::Landed(landed) => self.land(landed, turn),
                 Event::Item(Item::Import(item)) => {
                     self.answer_import(item, turn, verifier, runtime);
                 }
@@ -1036,25 +1041,17 @@ impl<E: Preset> ChainCore<E> {
     }
 
     /// The verdict of the newPayload call of block `landed.root`, back on the core thread in
-    /// turn `turn`: it is applied ([`Self::apply`]), and its envelope gets the answer. Then each
-    /// block that waited for it is tried again, in a turn of its own.
-    fn land<V: BlsVerifier + 'static>(
-        &mut self,
-        landed: Landed,
-        turn: u64,
-        verifier: &Arc<V>,
-        runtime: &Handle,
-    ) {
+    /// turn `turn`: it is applied ([`Self::apply`]), and its envelope gets the answer. Each block
+    /// that waited for it is tried again in a later turn, after the verdicts that landed too.
+    fn land(&mut self, landed: Landed, turn: u64) {
         let Some(call) = self.calls.remove(&landed.root) else {
             return;
         };
         let outcome = self.apply(landed.root, &call, &landed.verdict);
         // Applied also if the caller stopped waiting: the verdict is the EL's.
         answer(call.reply, turn, outcome);
-        for (_, item) in call.held {
-            let turn = self.begin_turn();
-            self.answer_import(item, turn, verifier, runtime);
-        }
+        self.retry
+            .extend(call.held.into_iter().map(|(_, item)| item));
     }
 
     /// Applies `verdict`, the EL's answer to the newPayload call `call` of the envelope of block
@@ -1838,16 +1835,19 @@ fn to_next_slot(now_ms: u128, genesis_time: u64, slot_ms: u64) -> Duration {
     Duration::from_millis(u64::try_from(next - now_ms).unwrap_or(u64::MAX))
 }
 
-/// The next event of the core: the verdict of a newPayload call first, then an item of `queue`
-/// while it is `open`. `None` once the queues are closed and empty.
+/// The next event of the core: the verdict of a newPayload call first, then a block of `retry`,
+/// then an item of `queue` while it is `open`. `None` once the queues are closed and empty.
 async fn next_event<E: Preset>(
     landing: &mut mpsc::Receiver<Landed>,
+    retry: &mut VecDeque<ImportItem<E>>,
     queue: &mut CoreQueue<E>,
     open: bool,
 ) -> Option<Event<E>> {
     tokio::select! {
         biased;
         Some(landed) = landing.recv() => Some(Event::Landed(landed)),
+        // Polled, and so popped, only if no verdict landed.
+        Some(item) = async { retry.pop_front() } => Some(Event::Item(Item::Import(item))),
         item = queue.next(), if open => item.map(Event::Item),
         else => None,
     }
