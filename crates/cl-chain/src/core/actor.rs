@@ -36,17 +36,20 @@
 //! - the core refused the block before and kept the refusal: the same answer again;
 //! - the parent has no pre-state, in the LRU or else in the fork choice store (see
 //!   [Seen roots](#seen-roots)): IGNORE;
-//! - the block slot is at or before the slot of the parent block: INVALID, not kept;
+//! - the block slot is at or before the slot of the parent block: INVALID, not kept, but IGNORE
+//!   while the parent payload that the block builds on is not verified (see below);
 //! - the block slot is at most [`PRE_STATE_EPOCHS`] epochs of slots after the slot of the parent
 //!   pre-state, and `proposer_index` is another validator than the proposer of that slot in the
-//!   lookahead of that pre-state: INVALID, not kept. The lookahead ends with the epoch after the
-//!   one of the pre-state. Past it, the transition checks the proposer;
+//!   lookahead of that pre-state: INVALID, not kept, but IGNORE as in the check before. The
+//!   lookahead ends with the epoch after the one of the pre-state. Past it, the transition checks
+//!   the proposer;
 //! - the block builds on the FULL payload of its parent (`get_parent_payload_status`: the bid's
 //!   `parent_block_hash` is the `block_hash` of the bid of the parent pre-state) and the fork
-//!   choice store has not verified that payload (`is_payload_verified`): IGNORE. If a newPayload
-//!   call is out for that payload and the block has a place to wait for it, the block goes on to
-//!   the check of its proposer signature, and waits for the call after it, with no walk (see
-//!   [Envelope import](#envelope-import));
+//!   choice store has not verified that payload (`is_payload_verified`): IGNORE, also if
+//!   one of the two checks above fails, as the gossip rules check the parent payload before them.
+//!   If a newPayload call is out for that payload and the block has a place to wait for it, the
+//!   block goes on to the check of its proposer signature, and waits for the call after it, with no
+//!   walk (see [Envelope import](#envelope-import));
 //! - the block slot is more than [`PRE_STATE_EPOCHS`] epochs of slots after the slot of the
 //!   parent pre-state: the far-parent path below, in place of the checks that follow here;
 //! - `proposer_index` is past the registry of the pre-state: INVALID, kept;
@@ -276,9 +279,10 @@
 //! proposer index wait, so a proposer that equivocates takes no place of another one, and
 //! [`MAX_HELD_BLOCKS`] bounds the memory of all that wait. The order is:
 //!
-//! - the slot of the block and its proposer, as in each block import: a block at or before the
-//!   finalized slot or the slot of its parent, or of another validator than the proposer of its
-//!   slot, takes no place and costs no VerifyBls call;
+//! - the slot of the block and its proposer: a block at or before the finalized slot or the slot of
+//!   its parent, or of another validator than the proposer of its slot, is IGNORE at once. It takes
+//!   no place and costs no VerifyBls call. The last two are INVALID only once the payload is
+//!   verified;
 //! - the lookahead of the parent pre-state does not reach the block slot: IGNORE at once, with no
 //!   VerifyBls call. Each validator could sign such a block and take its places. The block can
 //!   come again once the payload is verified;
@@ -1250,13 +1254,30 @@ impl<E: Preset> ChainCore<E> {
         let Some(parent_state) = pre_state(&self.snapshots, &self.store, &parent) else {
             return Outcome::Ignored(format!("no pre-state for the parent {parent}"));
         };
+        // The store alone: `payload_verified` is `false` for a parent that the LRU dropped.
+        let unverified = bid.parent_block_hash
+            == parent_state.latest_execution_payload_bid.block_hash
+            && !is_payload_verified(&self.store, parent);
+        let ignored = || {
+            Outcome::Ignored(format!(
+                "the payload of the parent {parent} is not verified"
+            ))
+        };
         // Two proofs about the message: its parent root fixes the slot of the parent block and the
         // lookahead of the parent state. So an honest block has another root, whoever signed this
         // one. Not kept: they cost no VerifyBls call to find again, and an unsigned message must
-        // not push out a kept refusal.
+        // not push out a kept refusal. INVALID only if the parent payload is not the question: the
+        // gossip rules ignore a block on a payload that is not verified before these two checks.
+        let refuse = |e| {
+            if unverified {
+                ignored()
+            } else {
+                Outcome::Invalid(e)
+            }
+        };
         let parent_slot = parent_state.latest_block_header.slot;
         if slot <= parent_slot {
-            return Outcome::Invalid(StfError::BlockNotNewer {
+            return refuse(StfError::BlockNotNewer {
                 block: slot,
                 latest: parent_slot,
             });
@@ -1267,21 +1288,12 @@ impl<E: Preset> ChainCore<E> {
         if let Ok(expected) = scheduled {
             // An index past the registry gets its own answer below.
             if proposer != expected && in_registry(parent_state, proposer) {
-                return Outcome::Invalid(StfError::WrongProposer {
+                return refuse(StfError::WrongProposer {
                     block: proposer,
                     expected,
                 });
             }
         }
-        // The store alone: `payload_verified` is `false` for a parent that the LRU dropped.
-        let unverified = bid.parent_block_hash
-            == parent_state.latest_execution_payload_bid.block_hash
-            && !is_payload_verified(&self.store, parent);
-        let ignored = || {
-            Outcome::Ignored(format!(
-                "the payload of the parent {parent} is not verified"
-            ))
-        };
         let near =
             slot.saturating_sub(parent_state.slot) <= PRE_STATE_EPOCHS * E::slots_per_epoch();
         // With a call out for it, the block can wait, but it takes its place only once its
