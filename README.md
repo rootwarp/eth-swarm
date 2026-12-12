@@ -1,10 +1,9 @@
-# eth-swarm (Frozen)
+# eth-swarm (Archived)
 
-This repository is frozen at `develop` commit [`a0b8f2571410cac670fd2057ac356a7f05b3a688`](https://github.com/rootwarp/eth-swarm/tree/a0b8f2571410cac670fd2057ac356a7f05b3a688).
+This repository has been **archived read-only** after migrating all crates, protocols, tooling, fuzz targets, ops/Kurtosis suites, CI workflows, and open issues into the unified [`rootwarp/rvc`](https://github.com/rootwarp/rvc) monorepo.
 
-Development of the beacon node now continues in the unified [`rootwarp/rvc`](https://github.com/rootwarp/rvc) monorepo.
-
+- Migration source snapshot: tag [`migration-source`](https://github.com/rootwarp/eth-swarm/tree/migration-source) (`a0b8f2571410cac670fd2057ac356a7f05b3a688`)
 - Migration epic: [rootwarp/rvc#1342](https://github.com/rootwarp/rvc/issues/1342)
-- Freeze tracking issue: [rootwarp/rvc#1352](https://github.com/rootwarp/rvc/issues/1352)
+- Archive closeout issue: [rootwarp/rvc#1406](https://github.com/rootwarp/rvc/issues/1406)
 
-Pushes and pull request merges to `main` and `develop` are blocked. Open issues will be transferred to `rootwarp/rvc` as their crates migrate, and this repository will be archived read-only once the migration completes.
+All ongoing beacon-node development and issue tracking continues in [`rootwarp/rvc`](https://github.com/rootwarp/rvc) (labeled `bn`).
